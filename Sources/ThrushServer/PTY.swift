@@ -5,7 +5,7 @@ import Foundation
 import ThrushCore
 
 // All PTY events and ownership changes run on the server's serial queue.
-final class PseudoTerminal: @unchecked Sendable {
+final class PTY: @unchecked Sendable {
     let fd: Int32
     /// The shell's supervisor, whose child is the shell.
     let supervisor: pid_t

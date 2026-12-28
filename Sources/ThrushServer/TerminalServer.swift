@@ -13,7 +13,7 @@ private struct Control: Decodable { let type: String; let cols, rows: Int? }
 
 /// A shell's PTY, the terminal that keeps its screen for a replay, and the program running in it.
 private final class Shell: @unchecked Sendable {
-    let pty: PseudoTerminal
+    let pty: PTY
     var terminal: Terminal
     /// The foreground program last reported to the socket.
     var program: String?
@@ -22,7 +22,7 @@ private final class Shell: @unchecked Sendable {
     /// When the latest output or input arrived.
     var active = DispatchTime.now()
 
-    init(_ pty: PseudoTerminal, size: Terminal.Size, historyLimit: Int) {
+    init(_ pty: PTY, size: Terminal.Size, historyLimit: Int) {
         self.pty = pty
         terminal = Terminal(size: size, historyLimit: historyLimit)
     }
@@ -140,8 +140,8 @@ public final class TerminalServer: @unchecked Sendable {
     /// does anything else, so that process becomes the shell's supervisor rather than another copy of the app.
     public static func runShellIfLaunched() {
         let arguments = CommandLine.arguments
-        guard arguments.count == 4, arguments[1] == PseudoTerminal.flag else { return }
-        exit(PseudoTerminal.supervise(shell: arguments[2], name: arguments[3]))
+        guard arguments.count == 4, arguments[1] == PTY.flag else { return }
+        exit(PTY.supervise(shell: arguments[2], name: arguments[3]))
     }
 
     /// Creates a server on 127.0.0.1 at the address in `file`, which `url(file:)` picks the first time.
@@ -384,7 +384,7 @@ public final class TerminalServer: @unchecked Sendable {
         if let port = NWEndpoint.Port(rawValue: handoff.port), port != 0 { try listen(at: port) }
         for saved in handoff.shells {
             let size = Terminal.Size(columns: saved.columns, rows: saved.rows)
-            let pty = PseudoTerminal(master: saved.master, supervisor: saved.supervisor, device: saved.device,
+            let pty = PTY(master: saved.master, supervisor: saved.supervisor, device: saved.device,
                                      queue: queue, cleanup: cleanup)
             guard let id = saved.id.map(Key.id) else { pty.stop(); continue }
             let shell = Shell(pty, size: size, historyLimit: historyLimit)
@@ -539,7 +539,7 @@ public final class TerminalServer: @unchecked Sendable {
                 let path = Self.existing(request?.shell, folder: false) ?? shell
                 let name = login ? "-" + URL(filePath: path).lastPathComponent : path
                 let folder = Self.existing(request?.directory, folder: true).map { URL(filePath: $0, directoryHint: .isDirectory) }
-                let pty = try PseudoTerminal(shell: path, name: name, directory: folder ?? directory,
+                let pty = try PTY(shell: path, name: name, directory: folder ?? directory,
                                              environment: environment(for: request?.id, shell: path),
                                              size: size, queue: queue, cleanup: cleanup)
                 keep(Shell(pty, size: size, historyLimit: historyLimit), as: id)
