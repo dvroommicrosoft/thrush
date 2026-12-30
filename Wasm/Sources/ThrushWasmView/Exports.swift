@@ -477,7 +477,6 @@ func reset(handle: Int, columns: Int, rows: Int, newShell: Bool, historyLimit: I
     } else {
         terminals[handle]!.prepareForReplay(at: size, historyLimit: limit)
     }
-    views[handle].replaces = newShell ? .newShell : .replay
 }
 
 /// Leaves the terminal's progress, title and working directory in the output buffer when any of them changed since
@@ -627,12 +626,9 @@ func landOnCommand(handle: Int, older: Bool) -> Int {
 /// The viewport onto a terminal's lines, which draws them with the metrics and theme a browser gives.
 private final class View {
     var viewport = Viewport()
-    /// Starts active, since the browser asks for a frame only while the page shows.
     var gate = SynchronizedOutputGate()
     var theme = TerminalTheme.dark
     var width = 0
-    /// What the terminal's next copy replaces the content the view shows with, if anything.
-    var replaces: Viewport.Replacement?
     /// The progress, title and working directory `thrush_changes` last reported, so a write that changes none of them
     /// costs the driver nothing to decode. A new view starts it over, and the driver keeps what the app heard.
     var report: [UInt8] = []
@@ -643,13 +639,6 @@ private final class View {
 
     /// Takes the terminal's latest copy at `time`, unless synchronized output holds it.
     func display(_ terminal: Terminal, at time: Double) {
-        if let replacement = replaces {
-            replaces = nil
-            generation = terminal.generation
-            gate.reset()
-            viewport.replace(terminal, as: replacement)
-            return
-        }
         let shown = terminal.generation != generation ? gate.submit(terminal, at: time) : gate.release(at: time)
         generation = terminal.generation
         if let shown { viewport.display(shown) }

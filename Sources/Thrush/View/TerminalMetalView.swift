@@ -561,13 +561,13 @@ package final class TerminalMetalView: PlatformView {
         programColors = colors
         if (color(.background), backgroundOpacity) != background { backgroundChanged() }
     }
-    /// Starts inactive, since only a view in a window shows output.
-    private var synchronizedOutput = SynchronizedOutputGate(active: false)
+    private var synchronizedOutput = SynchronizedOutputGate()
     private var finalFrameRevision: UInt64 = 0
     private var finalFrameWaiter: CheckedContinuation<Void, Never>?
 
-    /// Displays the latest state of the terminal, preserving the viewport's selection and scroll position when possible.
-    /// A client hands it the copy `Terminal.snapshot()` makes, so the view holds none of what only writing needs.
+    /// Displays the latest state of the terminal, whether that's the program's next output, a replay or a new shell's
+    /// screen, preserving the viewport's selection and scroll position when possible. A client hands it the copy
+    /// `Terminal.snapshot()` makes, so the view holds none of what only writing needs.
     func display(_ next: Terminal) { show(synchronizedOutput.submit(next, at: CACurrentMediaTime())) }
 
     /// Shows what synchronized output released, or has the pacer draw at the deadline of what it still holds.
@@ -586,14 +586,8 @@ package final class TerminalMetalView: PlatformView {
         framePacer.nextFrame = nextFrame(after: framePacer.frameTime)
     }
 
-    /// Installs a replay, a kept screen or a new shell without disturbing its native responder.
-    func replaceDisplayedTerminal(_ next: Terminal, as replacement: Viewport.Replacement = .replay) {
-        synchronizedOutput.reset()
-        take(next, as: replacement)
-    }
-
-    /// Shows the program's next output, unless it shows already, or what replaces it.
-    private func take(_ next: Terminal, as replacement: Viewport.Replacement? = nil, holdsForLift: Bool = true) {
+    /// Shows `next`, unless it shows already.
+    private func take(_ next: Terminal, holdsForLift: Bool = true) {
         #if os(iOS)
         let isSettled = waitingFrame == nil
         #else
@@ -601,10 +595,9 @@ package final class TerminalMetalView: PlatformView {
         // replaces it.
         let isSettled = !viewport.isResizedAhead
         #endif
-        if replacement == nil, isSettled, viewport.terminal?.generation == next.generation { return }
-        guard applyToViewport(next, as: replacement, holdsForLift: holdsForLift) else { return }
+        if isSettled, viewport.terminal?.generation == next.generation { return }
+        guard applyToViewport(next, holdsForLift: holdsForLift) else { return }
         #if os(macOS)
-        if replacement != nil { macInput.invalidateAccessibleText() }
         if viewport.terminal?.size == gridSize { framePacer.awaitsAnswer = false }
         #endif
         showProgramColors()
@@ -617,11 +610,11 @@ package final class TerminalMetalView: PlatformView {
     }
 
     /// Applies `next` to `viewport`, or holds it until the turn or lift animation ends.
-    private func applyToViewport(_ next: Terminal, as replacement: Viewport.Replacement?, holdsForLift: Bool) -> Bool {
+    private func applyToViewport(_ next: Terminal, holdsForLift: Bool) -> Bool {
         #if os(iOS)
         if holdsGridGeometry {
             if waitingFrame != nil || next.size != viewport.terminal?.size {
-                holdFrame(next, as: replacement)
+                waitingFrame = next
                 if next.size == heldGrid {
                     heldGrid = nil
                     onHeldGridReady?()
@@ -630,22 +623,22 @@ package final class TerminalMetalView: PlatformView {
             }
         } else if holdsForLift, !viewport.isScrolling, isLiftAnimating {
             if waitingFrame != nil {
-                holdFrame(next, as: replacement)
+                waitingFrame = next
                 return false
             }
             if viewport.lift > 0 {
-                if viewport.showIfLiftHolds(next, as: replacement) { return true }
-                holdFrame(next, as: replacement)
+                if viewport.showIfLiftHolds(next) { return true }
+                waitingFrame = next
                 armLiftHoldBackstop()
                 return false
             }
         } else if waitingFrame != nil {
-            holdFrame(next, as: replacement)
+            waitingFrame = next
             releaseLiftHold(force: true)
             return false
         }
         #endif
-        viewport.show(next, as: replacement)
+        viewport.display(next)
         return true
     }
 
@@ -663,7 +656,7 @@ package final class TerminalMetalView: PlatformView {
     /// shows the final screen when it draws again.
     /// Simulator provides the GPU completion callback in place of a drawable presentation handler.
     func presentFinal(_ next: Terminal) async {
-        synchronizedOutput.reset()
+        synchronizedOutput = .init()
         take(next, holdsForLift: false)
         guard active, isInOpenWindow, MetalContext.device != nil else { return }
         finishFinalFrame()
@@ -682,7 +675,7 @@ package final class TerminalMetalView: PlatformView {
     /// Clears the displayed screen, selection, scroll position and pending input before displaying a different terminal.
     func reset() {
         finishFinalFrame()
-        synchronizedOutput.reset()
+        synchronizedOutput = .init()
         #if os(macOS)
         macInput.invalidateAccessibleText()
         #else
@@ -719,7 +712,7 @@ package final class TerminalMetalView: PlatformView {
             // The new bounds and the first frame drawn for them commit together.
             nextFramePresentsWithTransaction = true
             updateGeometry()
-            if let waiting { take(waiting.terminal, as: waiting.replacement) }
+            if let waiting { take(waiting) }
         }
     }
     /// Called when a frame at the grid the hold waits for arrives. It waits until the hold ends.
@@ -727,8 +720,8 @@ package final class TerminalMetalView: PlatformView {
     /// The grid the hold waits for a frame at, while the newest frame, waiting or shown, is at another.
     private var heldGrid: Terminal.Size?
     /// A frame the held picture can't show waits for the turn or lift animation to end, and a later frame takes
-    /// its place. It's still a replacement when one it took the place of was.
-    private var waitingFrame: (terminal: Terminal, replacement: Viewport.Replacement?)?
+    /// its place.
+    private var waitingFrame: Terminal?
 
     /// Publishes the grid that fits the canvas's destination viewport above the inset while the held frame stays on
     /// screen, in the turn's animation with the keyboard down and again when it ends. Returns whether the hold still
@@ -741,7 +734,7 @@ package final class TerminalMetalView: PlatformView {
         let next = metrics.size(in: viewport, inset: canvasLayout?.inset ?? 0)
         publishGrid(next)
         // Measured after publishing, so a frame that answers at once counts.
-        heldGrid = (waitingFrame?.terminal ?? self.viewport.terminal)?.size != next ? next : nil
+        heldGrid = (waitingFrame ?? self.viewport.terminal)?.size != next ? next : nil
         return heldGrid != nil
     }
 
@@ -753,11 +746,6 @@ package final class TerminalMetalView: PlatformView {
     private var isLiftAnimating: Bool {
         guard window != nil, active else { return false }
         return layer.animationKeys()?.contains(where: { $0.hasPrefix("transform") }) == true
-    }
-
-    private func holdFrame(_ next: Terminal, as replacement: Viewport.Replacement?) {
-        let earlier = waitingFrame?.replacement
-        waitingFrame = (next, earlier == .newShell ? earlier : replacement ?? earlier)
     }
 
     private func clearLiftHold(keepingFrame: Bool = false) {
@@ -785,7 +773,7 @@ package final class TerminalMetalView: PlatformView {
                 layer.removeAnimation(forKey: key)
             }
         }
-        take(waiting.terminal, as: waiting.replacement, holdsForLift: false)
+        take(waiting, holdsForLift: false)
     }
     #endif
 
@@ -899,7 +887,6 @@ package final class TerminalMetalView: PlatformView {
             macInput.refresh()
             #endif
         }
-        show(synchronizedOutput.setActive(active && isInOpenWindow, at: CACurrentMediaTime()))
         updateGeometry()
         updateCursorSpinner()
         invalidateFrame()
@@ -911,11 +898,7 @@ package final class TerminalMetalView: PlatformView {
         guard active != visible else { return }
         drawing = visible ? .everyFrame : .nothing
         updateCursorSpinner()
-        show(synchronizedOutput.setActive(visible && isInOpenWindow, at: CACurrentMediaTime()))
         if visible {
-            // A view that let go of its copy shows the newest output at once, as a new view does, rather than nothing
-            // while a synchronized update finishes.
-            if viewport.terminal == nil { show(synchronizedOutput.release(at: .infinity)) }
             #if os(macOS)
             if showsFrame { invalidateFrame() } else { needsLayout = true }
             #else
@@ -935,7 +918,7 @@ package final class TerminalMetalView: PlatformView {
     /// view to take as it shows.
     func releaseTerminal() {
         guard !active else { return }
-        synchronizedOutput.reset()
+        synchronizedOutput = .init()
         viewport.release()
     }
 
@@ -1032,7 +1015,6 @@ package final class TerminalMetalView: PlatformView {
     /// aside, as it does what comes after it.
     func drawFirstFrame() {
         guard !active, !showsFrame else { return }
-        show(synchronizedOutput.handOver(at: CACurrentMediaTime(), endingHold: viewport.terminal == nil))
         drawing = .firstFrame
         drawAsItShows()
     }

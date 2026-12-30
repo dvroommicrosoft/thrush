@@ -13,6 +13,7 @@ extension Terminal {
     /// A client's terminal as it resumes, which a replay of `original` rebuilds.
     package init(resuming original: Terminal) {
         self.init(size: original.size)
+        prepareForReplay(at: original.size)
         _ = write(original.replay())
     }
 

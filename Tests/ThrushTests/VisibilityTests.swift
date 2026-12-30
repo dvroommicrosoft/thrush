@@ -454,20 +454,18 @@ import ThrushCore
 @testable import Thrush
 #endif
 
-@Test func hiddenDrawingCoalescesOutputAndRetainsTheNativeReader() throws {
+@Test func aHiddenViewDrawsNothingAndShowsTheNewestAsItShows() throws {
     let view = TerminalMetalView(frame: .init(x: 0, y: 0, width: 402, height: 370))
     let window = mountTestView(view)
     defer { withExtendedLifetime(window) {} }
     var terminal = Terminal(columns: 40, rows: 10, "Build running\r\n")
     view.display(terminal)
-    let initial = try #require(view.viewport.terminal?.generation)
     let submissions = view.submissionCount
     view.setVisible(false)
     for line in 1...60 {
         terminal.write("Completed step \(line)\r\n")
         view.display(terminal)
     }
-    #expect(view.viewport.terminal?.generation == initial)
     #expect(view.submissionCount == submissions)
     view.setVisible(true)
     #expect(view.viewport.terminal?.generation == terminal.generation)

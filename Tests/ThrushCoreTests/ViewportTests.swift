@@ -59,19 +59,23 @@ import ThrushFixtures
     #expect(viewport.terminal != nil)
 }
 
-private func replayScreen(_ lines: [String], columns: Int = 12, rows: Int = 3) -> Terminal {
-    let terminal = Terminal(columns: columns, rows: rows, lines.joined(separator: "\r\n"))
+/// A client's terminal that shows `lines` once `replays` replays have rebuilt it.
+private func screen(_ lines: [String], columns: Int = 12, replays: Int = 0) -> Terminal {
+    let size = Terminal.Size(columns: columns, rows: 3)
+    var terminal = Terminal(size: size)
+    for _ in 0..<replays { terminal.prepareForReplay(at: size) }
+    terminal.write(lines.joined(separator: "\r\n"))
     return terminal.snapshot()
 }
 
 @Test func replacingReplayRelocatesWrappedPlaceAndBackwardSelection() {
     var viewport = Viewport()
-    viewport.display(replayScreen(["old", "0123456789abcdef", "after", "tail", "extra", "$"], columns: 8))
+    viewport.display(screen(["old", "0123456789abcdef", "after", "tail", "extra", "$"], columns: 8))
     viewport.scroll(by: -(viewport.historyCount - 2))
     viewport.selection = .init(anchor: .init(row: viewport.top, column: 3), head: .init(row: viewport.top, column: 0))
     #expect(selectedText(viewport) == "89ab")
 
-    viewport.replace(replayScreen(["new", "old", "0123456789abcdef", "after", "tail", "extra", "$"], columns: 4))
+    viewport.display(screen(["new", "old", "0123456789abcdef", "after", "tail", "extra", "$"], columns: 4, replays: 1))
     #expect(viewport.shown.first?.text == "89ab")
     #expect(viewport.selection == .init(anchor: .init(row: viewport.top, column: 3),
                                         head: .init(row: viewport.top, column: 0)))
@@ -80,60 +84,60 @@ private func replayScreen(_ lines: [String], columns: Int = 12, rows: Int = 3) -
 
 @Test func replacingReplayFindsNearestSurvivingNeighborOrOldestRow() {
     var viewport = Viewport()
-    viewport.display(replayScreen(["apple", "birch", "cedar", "elm", "fern", "ivy"]))
+    viewport.display(screen(["apple", "birch", "cedar", "elm", "fern", "ivy"]))
     viewport.scroll(by: -(viewport.historyCount - 2))
     viewport.selection = viewport.terminal?.line(through: viewport.top)
-    viewport.replace(replayScreen(["first", "elm", "spruce", "birch", "end"]))
+    viewport.display(screen(["first", "elm", "spruce", "birch", "end"], replays: 1))
     #expect(viewport.shown.first?.text == "elm")
     #expect(viewport.selection == nil)
 
-    viewport.replace(replayScreen(["from scratch", "row two", "three", "four", "five"]))
+    viewport.display(screen(["from scratch", "row two", "three", "four", "five"], replays: 2))
     #expect(viewport.offset == viewport.historyCount)
     #expect(viewport.shown.first?.text == "from scratch")
 
     // With nothing below surviving either, it rests at the end of the nearest line above that did.
     viewport = Viewport()
-    viewport.display(replayScreen(["apple", "birch", "cedar", "elm", "fern", "ivy"]))
+    viewport.display(screen(["apple", "birch", "cedar", "elm", "fern", "ivy"]))
     viewport.scroll(by: -(viewport.historyCount - 2))
-    viewport.replace(replayScreen(["first", "birch", "spruce", "oak", "pine", "end"]))
+    viewport.display(screen(["first", "birch", "spruce", "oak", "pine", "end"], replays: 1))
     #expect(viewport.shown.first?.text == "birch")
 }
 
 @Test func replacingReplayUsesUniqueNeighborsAndRejectsAmbiguousEndpoints() {
     var viewport = Viewport()
-    viewport.display(replayScreen(["one", "repeat", "two", "tag", "repeat", "end", "live"]))
+    viewport.display(screen(["one", "repeat", "two", "tag", "repeat", "end", "live"]))
     viewport.scroll(by: -(viewport.historyCount - 1))
     viewport.selection = viewport.terminal?.line(through: viewport.top)
-    viewport.replace(replayScreen(["new", "one", "repeat", "two", "tag", "repeat", "end", "live"]))
+    viewport.display(screen(["new", "one", "repeat", "two", "tag", "repeat", "end", "live"], replays: 1))
     #expect(selectedText(viewport) == "repeat")
     #expect(viewport.shown[1].text == "two")
 
     // The rows the new terminal kept can't identify which of two identical
     // occurrences in the old one a person selected.
     viewport = Viewport()
-    viewport.display(replayScreen(["a", "repeat", "b", "a", "repeat", "b", "live"]))
+    viewport.display(screen(["a", "repeat", "b", "a", "repeat", "b", "live"]))
     viewport.scroll(by: -(viewport.historyCount - 1))
     viewport.selection = viewport.terminal?.line(through: viewport.top)
-    viewport.replace(replayScreen(["a", "repeat", "b", "live"]))
+    viewport.display(screen(["a", "repeat", "b", "live"], replays: 1))
     #expect(viewport.selection == nil)
 
     // Nor can a neighbour above that names one copy and a neighbour below that names another.
     viewport = Viewport()
-    viewport.display(replayScreen(["x", "repeat", "y", "end", "live"]))
+    viewport.display(screen(["x", "repeat", "y", "end", "live"]))
     viewport.scroll(by: -(viewport.historyCount - 1))
     viewport.selection = viewport.terminal?.line(through: viewport.top)
-    viewport.replace(replayScreen(["x", "repeat", "z", "w", "repeat", "y", "end", "live"]))
+    viewport.display(screen(["x", "repeat", "z", "w", "repeat", "y", "end", "live"], replays: 1))
     #expect(viewport.selection == nil)
 }
 
 @Test func replacingReplayRequiresExactBytesBetweenUniqueSelectionEndpoints() {
     var viewport = Viewport()
-    viewport.display(replayScreen(["head", "cafe\u{301}", "tail"]))
+    viewport.display(screen(["head", "cafe\u{301}", "tail"]))
     viewport.selection = .init(anchor: .init(row: 0, column: 0), head: .init(row: 2, column: 3))
     // The same bytes keep it, though the view is at the latest.
-    viewport.replace(replayScreen(["head", "cafe\u{301}", "tail"]))
+    viewport.display(screen(["head", "cafe\u{301}", "tail"], replays: 1))
     #expect(selectedText(viewport) == "head\ncafe\u{301}\ntail")
-    viewport.replace(replayScreen(["head", "café", "tail"]))
+    viewport.display(screen(["head", "café", "tail"], replays: 2))
     #expect(viewport.offset == 0)
     #expect(viewport.selection == nil)
 }
@@ -149,8 +153,8 @@ private func replayScreen(_ lines: [String], columns: Int = 12, rows: Int = 3) -
     padding.selection = .init(anchor: .init(row: 9, column: 0), head: .init(row: 9, column: 1))
     terminal.startNewShell(at: size)
     let screen = terminal.snapshot()
-    selected.replace(screen, as: .newShell)
-    padding.replace(screen, as: .newShell)
+    selected.display(screen)
+    padding.display(screen)
     selected.scroll(by: -selected.historyCount)
     #expect(selected.selection == .init(anchor: .init(row: 4, column: 0), head: .init(row: 4, column: 3)))
     #expect(padding.selection == nil)
@@ -171,9 +175,11 @@ private func replayScreen(_ lines: [String], columns: Int = 12, rows: Int = 3) -
     let held = try #require(viewport.foundLinks.first)
     #expect(held.link.uri == "https://old.example.com/a")
 
-    viewport.replace(plain)
+    viewport.reset()
+    viewport.display(plain)
     #expect(viewport.foundLinks.isEmpty)
-    viewport.replace(new)
+    viewport.reset()
+    viewport.display(new)
     let renewed = viewport.foundLinks
     #expect(renewed.map(\.link.uri) == ["https://new.example.com/b"])
     viewport.reset()
@@ -481,7 +487,8 @@ private func replayScreen(_ lines: [String], columns: Int = 12, rows: Int = 3) -
     var shown = viewport.showIfLiftHolds(terminal.snapshot())
     #expect(shown && viewport.lift == keyboard && viewport.canvasLines.last == "$ ls")
     terminal.write("\(esc)[?1049h")
-    shown = viewport.showIfLiftHolds(terminal.snapshot()) || viewport.showIfLiftHolds(agent().snapshot(), as: .replay)
+    shown = viewport.showIfLiftHolds(terminal.snapshot())
+        || viewport.showIfLiftHolds(Terminal(resuming: agent()).snapshot())
     #expect(!shown && viewport.lift == keyboard && viewport.canvasLines.last == "$ ls")
     viewport.display(terminal.snapshot())
     #expect(viewport.lift == 0)

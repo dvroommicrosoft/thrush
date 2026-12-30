@@ -122,9 +122,9 @@ import ThrushCore
     /// set with `.environment(\.terminalProbe, probe)` above it.
     package struct Probe {
         package enum Change {
-            /// The shell is ready, or a resumed shell awaits its replay.
-            case ready(resumed: Bool)
-            /// Output from the wire reached the screen.
+            /// The client connected, and the view shows its shell.
+            case ready
+            /// The program wrote.
             case output
         }
 
@@ -193,22 +193,20 @@ import ThrushCore
         #endif
         private var view: TerminalView?
         private var probe = Probe()
-        /// Whether the view holds its client, from its first measured grid until SwiftUI removes it, and on iPhone
-        /// while the app is in the foreground. It keeps reading output, shown or not.
-        private var attached = false
+        /// The view's mailbox from its client, from when it first shows the client until SwiftUI removes it, and on
+        /// iPhone while the app is in the foreground. The client keeps reading output, shown or not. Work begun with an
+        /// earlier mailbox stops.
+        private var output: OutputMailbox?
+        /// How many of the program's writes the view has heard of through its mailbox.
+        private var writes: UInt64 = 0
+        /// The shell whose screen the view last showed, as the terminal counts them.
+        private var shell: UInt64?
         /// Whether a person sees the view. A hidden view takes no input and reports no focus.
         private var shown = false
         private var reportedFocus = false
         private var appeared = false
         /// Whether the view draws. A window that's covered still shows its view, but nobody sees it draw.
         private var visible = false
-        /// Each attachment is one lifetime. Work stamped with an earlier one stops, as it does on the client actor.
-        private var lifetime: UInt64 = 0
-        /// The lifetime the view began on its client as it attached, which its attach and detach name.
-        private var clientLifetime: UInt64 = 0
-        private var shellRevision: UInt64 = 0
-        private var output: OutputMailbox?
-        private var reader: Task<Void, Never>?
         private var actions: Task<Void, Never>?
         private var spinnerDelay: Task<Void, Never>?
         private var announcedReconnect = false
@@ -247,10 +245,10 @@ import ThrushCore
             #endif
             canvas.metalView.onGridSizeChange = { [weak self] in self?.resize($0) }
             canvas.metalView.onThemeChange = { [weak self] theme in
-                self?.perform { client, _ in await client.actor.setPalette(theme.palette, cursor: theme.cursor) }
+                self?.perform { client in await client.actor.setPalette(theme.palette, cursor: theme.cursor) }
             }
             canvas.metalView.onMetricsChange = { [weak self] metrics in
-                self?.perform { client, _ in await client.actor.setCellPixels(metrics.cellPixels) }
+                self?.perform { client in await client.actor.setCellPixels(metrics.cellPixels) }
             }
             canvas.metalView.beforeOutputDraw = { [weak self] in self?.presentOutput() }
             canvas.metalView.onInput = { [weak self] in self?.input($0) }
@@ -267,6 +265,7 @@ import ThrushCore
                 stop()
                 phase = .idle
                 hasScreen = false
+                shell = nil
                 metalView?.reset()
                 if let prepare = probe.prepare { enqueue { await prepare(next.client) } }
             }
@@ -293,25 +292,9 @@ import ThrushCore
 
         private func updateActivity() {
             guard let view, let canvas else { return }
-            guard probe.isInForeground ?? canvas.isInForeground else {
-                if attached { stop() }
-                return
-            }
-            let starting = !attached
-            attached = true
-            if starting {
-                clientLifetime = view.client.actor.beginViewLifetime()
-                // A view that takes a client another view let go of, as a tab moved to another window does, draws
-                // that view's newest screen as it shows, rather than nothing until the client answers.
-                if !hasScreen, let terminal = view.client.output?.newest {
-                    metalView?.replaceDisplayedTerminal(terminal)
-                    hasScreen = true
-                }
-                // A view that attaches again holds keys until its client answers, as it does while it reconnects,
-                // so keys typed as the app returns arrive. A key in a displaced view takes the shell back, and a
-                // closed shell takes no keys.
-                if hasScreen, phase == .idle || phase == .connected { phase = .connecting }
-            }
+            guard probe.isInForeground ?? canvas.isInForeground else { return stop() }
+            let starting = output == nil
+            if starting { take(view.client) }
             let wasShown = shown
             shown = appeared && view.isActive && (probe.isVisible ?? canvas.isShown)
             #if os(macOS)
@@ -341,12 +324,28 @@ import ThrushCore
             #endif
         }
 
+        /// Takes the client for this view, from any other that has it.
+        private func take(_ client: TerminalClient) {
+            let earlier = client.output
+            earlier?.retire()
+            let mailbox = OutputMailbox { [weak self] in self?.clientChanged() }
+            (output, client.output) = (mailbox, mailbox)
+            writes = 0
+            // A view that takes a client another view let go of, as a tab moved to another window does, draws that
+            // view's newest screen as it shows, rather than nothing until the client answers.
+            if !hasScreen, let terminal = earlier?.newest?.terminal, terminal.replays > 0 { display(terminal) }
+            // A view that attaches again holds keys until its client answers, as it does while it reconnects, so keys
+            // typed as the app returns arrive. A key in a displaced view takes the shell back, and a closed shell
+            // takes no keys.
+            if hasScreen, phase == .idle || phase == .connected { phase = .connecting }
+        }
+
         private func setVisible(_ visible: Bool) {
             self.visible = visible
             if visible {
                 // The first frame shows the newest screen, with any output the view held while hidden.
                 presentOutput(notification: true)
-                if view?.client.hasUnseenOutput == true { view?.client.hasUnseenOutput = false }
+                view?.client.hasUnseenOutput = false
             }
             metalView?.setVisible(visible)
             updateSpinner()
@@ -374,15 +373,9 @@ import ThrushCore
         }
 
         private func stop() {
-            // Output the view holds is the client's to show again, from the screen it keeps.
-            let mailbox = output
+            guard let mailbox = output, let client = view?.client else { return }
             output = nil
-            lifetime &+= 1
-            reader?.cancel()
-            reader = nil
             size = nil
-            let wasAttached = attached
-            attached = false
             shown = false
             updateFocus()
             visible = false
@@ -391,18 +384,14 @@ import ThrushCore
             metalView?.cancelPendingInput()
             metalView?.finishFinalFrame()
             metalView?.setVisible(false)
-            guard wasAttached, let client = view?.client else { return }
-            // The detach follows any attach still on its way, even after SwiftUI removes the view, and a view that
-            // attached the client since keeps it.
-            let lifetime = clientLifetime
+            // The detach follows any attach still on its way, even after SwiftUI removes the view.
             enqueue {
+                await client.actor.detach(mailbox)
                 if client.output === mailbox { client.output = nil }
-                await client.actor.detach(lifetime: lifetime)
             }
         }
 
-        /// Keep native actions ordered across actor hops and SwiftUI visibility changes. The loop that reads the
-        /// client's changes suspends separately, so waiting for output never holds up a keystroke.
+        /// Keep native actions ordered across actor hops and SwiftUI visibility changes.
         private func enqueue(_ body: @escaping @MainActor () async -> Void) {
             let previous = actions
             actions = Task {
@@ -411,37 +400,40 @@ import ThrushCore
             }
         }
 
-        private func perform(_ operation: @escaping @MainActor (TerminalClient, UInt64) async throws -> Void) {
-            guard let client = view?.client else { return }
-            let stamp = lifetime
+        private func perform(_ operation: @escaping @MainActor (TerminalClient) async throws -> Void) {
+            guard let client = view?.client, let mailbox = output else { return }
             enqueue { [weak self] in
-                guard let self, lifetime == stamp, attached else { return }
-                // The client tells its view of a shell that's out of reach as a change.
-                try? await operation(client, stamp)
+                guard self?.output === mailbox else { return }
+                // The view hears of a shell that's out of reach as its client's status.
+                try? await operation(client)
             }
         }
 
         private func resize(_ measured: Terminal.Size) {
             // A hidden view attaches at its first grid and holds later ones until it shows, so a window's live resize
             // reflows only the terminals a person sees.
-            guard attached, measured != size, shown || size == nil else { return }
+            guard let output, measured != size, shown || size == nil else { return }
             size = measured
-            perform { [weak self] client, stamp in
+            perform { [weak self] client in
                 // One layout can pass through several grids, as when a window toolbar's safe area settles after
                 // the window resizes. The shell hears only the grid it settles on.
-                guard let self, size == measured else { return }
+                guard let self, size == measured, let metalView else { return }
                 // The new grid arrives as output, so a screen from before it can't draw after it.
                 try await client.actor.sendResize(to: measured)
-                await start(client, reclaim: false, stamp: stamp)
+                // A client rests until a view attaches it, and again if its server breaks the protocol.
+                guard self.output === output, (output.newest?.status ?? .idle) == .idle else { return }
+                let theme = metalView.resolvedTheme
+                await client.actor.attach(output, palette: theme.palette, cursor: theme.cursor,
+                                          cellPixels: metalView.metrics?.cellPixels)
             }
         }
 
         private func input(_ input: Terminal.Input) {
             guard case .paste(let text) = input, let confirmPaste = view?.confirmPaste,
                   view?.client.pastePressesReturn(text) == true else { return send(input) }
-            let stamp = lifetime, revision = shellRevision
+            let mailbox = output, shell = shell
             Task { [weak self] in
-                guard await confirmPaste(text), let self, lifetime == stamp, shellRevision == revision else { return }
+                guard await confirmPaste(text), let self, output === mailbox, self.shell == shell else { return }
                 send(input)
             }
         }
@@ -450,123 +442,74 @@ import ThrushCore
             guard metalView?.acceptsTerminalInput == true else { return }
             if phase == .displaced { reclaim() }
             // A queued keystroke belongs to the shell that was on screen when it was typed.
-            let revision = shellRevision
-            perform { client, _ in try await client.actor.send(input, forShell: revision) }
+            let shell = shell
+            perform { client in try await client.actor.send(input, forShell: shell) }
         }
 
         private func reclaim() {
             phase = .connecting
-            perform { [weak self] client, stamp in
-                // Let the read that reported displacement finish before starting another.
-                await self?.reader?.value
-                await self?.start(client, reclaim: true, stamp: stamp)
-            }
+            perform { client in await client.actor.attach(reclaim: true) }
         }
 
-        private func start(_ client: TerminalClient, reclaim: Bool, stamp: UInt64) async {
-            guard lifetime == stamp, reader == nil, let metalView else { return }
-            let theme = metalView.resolvedTheme
-            guard let first = await client.actor.attach(lifetime: clientLifetime, reclaim: reclaim,
-                                                        palette: theme.palette, cursor: theme.cursor,
-                                                        cellPixels: metalView.metrics?.cellPixels),
-                  lifetime == stamp, await apply(first, stamp: stamp) else { return }
-
-            let mailbox = OutputMailbox(terminal: first.hasScreen ? first.terminal : nil)
-            output = mailbox
-            client.output = mailbox
-            // The producer keeps only the client actor and this attachment's mailbox while waiting.
-            reader = Task { [weak self, actor = client.actor] in
-                // The read ends once the client rests, or another view attaches it.
-                try? await actor.readUpdates(into: mailbox) { [weak self] in
-                    guard let self, lifetime == stamp, output === mailbox else { return }
-                    if visible || !mailbox.carriesBytes { presentOutput(notification: true) } else { holdOutput() }
-                } deliver: { [weak self] update in
-                    guard let self, lifetime == stamp, output === mailbox else { return false }
-                    // Taking output a hidden view held lets the next output wake it again.
-                    presentOutput(notification: !visible)
-                    return await apply(update, stamp: stamp)
-                }
-                if self?.lifetime == stamp { self?.reader = nil }
-            }
+        /// The client changed since the view last took an update. A hidden view leaves the program's output in the
+        /// mailbox, which wakes it for no more until the view takes the newest as it shows, so a streaming hidden terminal
+        /// costs the main actor nothing. The view lets go of its own copies meanwhile, so the program's writes don't keep
+        /// old rows alive.
+        private func clientChanged() {
+            guard let update = output?.newest else { return }
+            if noteWrites(update), !visible { metalView?.releaseTerminal() } else { presentOutput(notification: true) }
         }
 
-        /// A hidden view leaves the program's output in the mailbox, which wakes it no more until the view takes the
-        /// newest as it shows, so a streaming hidden terminal costs the main actor nothing. The view lets go of its own
-        /// copies meanwhile, so the program's writes don't keep old rows alive.
-        private func holdOutput() {
-            noteOutput()
-            metalView?.releaseTerminal()
-        }
-
+        /// Shows the client as it is now, unless the view does.
         private func presentOutput(notification: Bool = false) {
-            if let frame = output?.take(notification: notification) { present(frame) }
-        }
-
-        private func present(_ output: Output) {
-            metalView?.display(output.terminal)
-            hasScreen = true
-            if output.carriesBytes { noteOutput() }
-        }
-
-        /// The program wrote, which a hidden view marks unseen.
-        private func noteOutput() {
-            probe.observe?(.output)
-            if !visible, let client = view?.client, !client.hasUnseenOutput { client.hasUnseenOutput = true }
-        }
-
-        private func apply(_ update: TerminalClient.Update, stamp: UInt64) async -> Bool {
-            let terminal = update.terminal
-            shellRevision = update.shellRevision
-            switch update.change {
-            case .ready(resumed: false):
-                metalView?.reset()
-                metalView?.display(terminal)
-                hasScreen = true
-                phase = .connected
-                probe.observe?(.ready(resumed: false))
-            case .replaced:
+            guard let update = output?.take(notification: notification) else { return }
+            noteWrites(update)
+            let isNewShell = shell != nil && shell != update.terminal.newShells
+            shell = update.terminal.newShells
+            if isNewShell {
                 metalView?.cancelPendingInput()
-                metalView?.replaceDisplayedTerminal(terminal, as: .newShell)
-                hasScreen = true
-                phase = .connected
-                probe.observe?(.ready(resumed: false))
                 if shown { metalView?.announce("New shell") }
-            case .ready(resumed: true):
-                probe.observe?(.ready(resumed: true))
-            case .output:
-                present(Output(terminal: terminal, carriesBytes: update.carriesBytes))
-            case .replay:
-                metalView?.replaceDisplayedTerminal(terminal)
-                hasScreen = true
-                phase = .connected
-                if update.carriesBytes { probe.observe?(.output) }
-            case .reconnecting, .displaced:
-                // A view without a screen shows the one the client kept, so a parked shell reattaches under its last
-                // output. Replacing one it shows would drop captured buttons, the pointer and held synchronized output.
-                if !hasScreen, update.hasScreen {
-                    metalView?.replaceDisplayedTerminal(terminal)
-                    hasScreen = true
-                }
-                phase = update.change == .displaced ? .displaced : .connecting
-                return phase != .displaced
-            case .closed:
-                await finishClose(terminal, stamp: stamp)
-                return false
             }
+            if update.status == .closed { return finishClose(update.terminal) }
+            // The client's terminal is blank until a shell has drawn in it.
+            if update.terminal.replays > 0 { display(update.terminal) }
+            let isReady = phase != .connected && update.status == .connected
+            phase = switch update.status {
+            case .idle: .idle
+            case .connected: .connected
+            case .displaced: .displaced
+            case .connecting, .resuming, .waiting, .closing, .closed: .connecting
+            }
+            if isReady { probe.observe?(.ready) }
+        }
+
+        private func display(_ terminal: Terminal) {
+            metalView?.display(terminal)
+            hasScreen = true
+        }
+
+        /// Whether the program wrote since the view last heard, which a hidden view marks unseen.
+        @discardableResult private func noteWrites(_ update: TerminalClient.Update) -> Bool {
+            guard update.writes != writes else { return false }
+            writes = update.writes
+            probe.observe?(.output)
+            if !visible { view?.client.hasUnseenOutput = true }
             return true
         }
 
-        private func finishClose(_ final: Terminal, stamp: UInt64) async {
-            guard lifetime == stamp, phase != .closed else { return }
-            let announces = phase != .idle && phase != .closing
+        private func finishClose(_ final: Terminal) {
+            guard phase != .closed else { return }
+            let announces = phase != .idle && phase != .closing, mailbox = output
             phase = .closing
-            // Present the final bytes, including synchronized output, before the keyboard goes down.
-            await metalView?.presentFinal(final)
-            guard lifetime == stamp else { return }
-            phase = .closed
-            hasScreen = true
-            metalView?.dismissKeyboard()
-            if announces, shown { metalView?.announce("Shell closed") }
+            Task {
+                // Present the final bytes, including synchronized output, before the keyboard goes down.
+                await metalView?.presentFinal(final)
+                guard output === mailbox else { return }
+                phase = .closed
+                hasScreen = true
+                metalView?.dismissKeyboard()
+                if announces, shown { metalView?.announce("Shell closed") }
+            }
         }
 
         /// A shown view takes keys while its shell is live. Until its client answers and while it waits for a shell,

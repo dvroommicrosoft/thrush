@@ -56,8 +56,8 @@ import UIKit
     }
     /// Whether the program has turned bracketed paste on, as of the output the app last heard about.
     @ObservationIgnored var bracketsPaste = false
-    /// The mailbox of the view that last attached the client, until it detaches it. A view that takes the client from
-    /// it, as a tab moved to another window does, draws its newest screen as it shows.
+    /// The mailbox of the view that last took the client, until it lets go. A view that takes the client from it, as a
+    /// tab moved to another window does, draws its newest screen as it shows.
     @ObservationIgnored var output: OutputMailbox?
     /// Called once for each read of output in which the program rang the bell, however many times it rang, so an app
     /// can play a sound, flash or badge the tab. Thrush never sounds or flashes on its own, so an app that leaves this
@@ -242,18 +242,16 @@ import UIKit
                 case .end(let status): client.onCommandEnd?(status)
                 }
             }
-            if client.title != metadata.title { client.title = metadata.title }
-            let workingDirectory = URL(string: metadata.workingDirectory)
-            if client.workingDirectory != workingDirectory { client.workingDirectory = workingDirectory }
-            if client.progress != metadata.progress { client.progress = metadata.progress }
-            if client.program != metadata.program { client.program = metadata.program }
-            let isAtPrompt = metadata.isAtPrompt && metadata.status == .connected
-            if client.isAtPrompt != isAtPrompt { client.isAtPrompt = isAtPrompt }
-            if client.size != metadata.size { client.size = metadata.size }
-            let localAddresses = metadata.localAddresses.compactMap { URL(string: $0) }
-            if client.localAddresses != localAddresses { client.localAddresses = localAddresses }
+            // Setting a value it already has notifies no one.
+            client.title = metadata.title
+            client.workingDirectory = URL(string: metadata.workingDirectory)
+            client.progress = metadata.progress
+            client.program = metadata.program
+            client.isAtPrompt = metadata.isAtPrompt && metadata.status == .connected
+            client.size = metadata.size
+            client.localAddresses = metadata.localAddresses.compactMap { URL(string: $0) }
             client.bracketsPaste = metadata.bracketsPaste
-            if client.status != metadata.status { client.status = metadata.status }
+            client.status = metadata.status
             if let text = events.copiedText { Self.copyToPasteboard(text) }
             if events.bells > 0 { client.onBell?() }
             for notification in events.notifications { client.onNotification?(notification) }
@@ -271,21 +269,6 @@ import UIKit
     }
 }
 
-extension TerminalClient {
-    /// A change and the terminal from the same turn of the client actor.
-    struct Update: Sendable {
-        let change: ClientActor.Change
-        /// The terminal, blank until a shell has drawn in it.
-        let terminal: Terminal
-        /// Whether there's a screen to show. A closed client always has its final one.
-        let hasScreen: Bool
-        /// Whether this update includes bytes from the wire, as a resize answer doesn't.
-        let carriesBytes: Bool
-        /// The shell that input typed over this screen belongs to.
-        let shellRevision: UInt64
-    }
-}
-
 extension TerminalClient.Status {
     init(_ status: ClientState.Status, full: Bool) {
         switch status {
@@ -293,53 +276,5 @@ extension TerminalClient.Status {
         case .closing, .closed: self = .closed
         case .idle, .connecting, .resuming, .waiting, .displaced: self = full ? .full : .disconnected
         }
-    }
-}
-
-extension ClientActor {
-    /// Ordinary output can run ahead of the view. A replay, lifecycle change or DEC synchronized
-    /// output must reach the view in order before another socket message is consumed.
-    func readUpdates(into output: OutputMailbox, notify: @escaping @MainActor @Sendable () -> Void,
-                     deliver: @MainActor @Sendable (TerminalClient.Update) async -> Bool) async throws {
-        var synchronized = terminal.modes.synchronizedOutput
-        while !Task.isCancelled {
-            let update = update(try await nextChange())
-            try Task.checkCancellation()
-            let wasSynchronized = synchronized
-            synchronized = update.terminal.modes.synchronizedOutput
-            if update.change == .output, !wasSynchronized, !synchronized {
-                if output.offer(update.terminal, carriesBytes: update.carriesBytes) { Task { @MainActor in notify() } }
-                continue
-            }
-            output.keep(update.terminal)
-            guard await deliver(update) else { return }
-        }
-    }
-
-    /// Attaches the client to the view whose `lifetime` this is, and returns the update that brings the view to where
-    /// the client is, or nil once another view attached it since.
-    func attach(lifetime: UInt64, reclaim: Bool, palette: Terminal.Palette, cursor: Terminal.RGB,
-                cellPixels: (width: Int, height: Int)?) async -> TerminalClient.Update? {
-        guard isNewest(lifetime) else { return nil }
-        let report = terminal.setPalette(palette, cursor: cursor)
-        terminal.cellPixels = cellPixels
-        attach(reclaim: reclaim)
-        let change: Change = switch status {
-        // The shell stayed connected while no view read it, as an app's PTY does, so the view takes its screen whole.
-        case .connected: .replay
-        case .displaced: .displaced
-        case .closed: .closed
-        case .idle, .connecting, .resuming, .waiting, .closing: .reconnecting
-        }
-        let first = update(change)
-        // An app's PTY kept its shell while the view was hidden, so that shell hears a new appearance now.
-        if let report { try? await send(report) }
-        return first
-    }
-
-    private func update(_ change: Change) -> TerminalClient.Update {
-        defer { pendingBytes = false }
-        return .init(change: change, terminal: snapshot(), hasScreen: hasScreen || status == .closed,
-                     carriesBytes: pendingBytes, shellRevision: shellRevision)
     }
 }

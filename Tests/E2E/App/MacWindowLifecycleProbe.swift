@@ -39,7 +39,7 @@ final class MacWindowLifecycleProbe {
     }
 
     private func observe() {
-        host.onReady = { [weak self] _ in self?.readyEvents += 1 }
+        host.onReady = { [weak self] in self?.readyEvents += 1 }
         host.view.onFrameSubmitted = { [weak self] time, _, grid in
             guard let self else { return }
             submitted += 1

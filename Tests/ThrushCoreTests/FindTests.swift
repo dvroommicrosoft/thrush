@@ -181,8 +181,8 @@ private func fourErrors() -> Terminal {
     #expect(viewport.matches.count == 8 && currentLine(viewport) == "say error 7")
     #expect(viewport.matches.allSatisfy { viewport.terminal?.text(in: $0) == "error" })
 
-    let replayed = Terminal(resuming: terminal)
-    viewport.replace(replayed.snapshot())
+    terminal = Terminal(resuming: terminal)
+    viewport.display(terminal.snapshot())
     #expect(viewport.matches.count == 8 && currentLine(viewport) == "say error 7")
 
     terminal.write("\(esc)[?1049hsay error")

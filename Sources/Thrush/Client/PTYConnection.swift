@@ -3,8 +3,7 @@ import ThrushCore
 import ThrushProtocol
 
 /// Connects a client to the PTY the app opens. Opening it makes a fresh shell, an accepted resize is the shell's
-/// answer, paced as the client's state paces it, and EOF or a failure ends the client. It keeps reading while the view is hidden, since an app's PTY has no
-/// server to resume from.
+/// answer, paced as the client's state paces it, and EOF or a failure ends the client.
 final class PTYConnection: ClientActor.Connection {
     typealias Open = @Sendable (Terminal.Size) async throws -> any PTY
 
@@ -72,11 +71,6 @@ final class PTYConnection: ClientActor.Connection {
         }
     }
 
-    func receive(in client: isolated ClientActor) async throws { await client.waitForChange() }
-
-    func detach(in _: isolated ClientActor) {}
-
-    func release(in client: isolated ClientActor) async { await client.closeShell() }
 }
 
 extension ClientActor {

@@ -57,22 +57,29 @@ final class ShellTestPeer {
 
     /// Attaches `client`, which starts a shell.
     func attach(_ client: ClientActor) async throws {
-        try #require(await client.attach())
-        try #require(try await client.nextChange() == .ready(resumed: false))
+        await client.attach()
+        try await client.reaches(.connected)
     }
 
     /// Detaches `client` and attaches it again, and it hears that its shell is the same one. A replay comes next.
     func reattach(_ client: ClientActor) async throws {
         await client.detach()
         resumeNextAttachment = true
-        try #require(await client.attach())
-        try #require(try await client.nextChange() == .ready(resumed: true))
+        await client.attach()
+        try await client.reaches(.resuming)
     }
 
-    /// Sends `output`, which `client` reads as `change`.
-    func send(_ output: String, to client: ClientActor, as change: ClientActor.Change = .output) async throws {
+    /// Sends `output`, a replay when the shell resumes, and returns once `client` has read it and told its app.
+    func send(_ output: String, to client: ClientActor) async throws { try await send(Array(output.utf8), to: client) }
+
+    func send(_ output: [UInt8], to client: ClientActor) async throws {
+        let read = await client.receivedBytes + output.count
         try send(output)
-        #expect(try await client.nextChange() == change)
+        try await waitFor("The client must read what the shell sent.") {
+            let (received, status) = await (client.receivedBytes, client.status)
+            return received == read && status == .connected
+        }
+        await client.lastReport?.value
     }
 
     private func accept(_ socket: NWConnection) {
@@ -157,6 +164,14 @@ final class ShellTestPeer {
         urlSession.invalidateAndCancel()
         listener.cancel()
         sockets.forEach { $0.cancel() }
+    }
+}
+
+extension ClientActor {
+    /// Returns once the client gets to `status`, and its app has heard.
+    @MainActor func reaches(_ status: Status, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        try await waitFor("The client must be \(status).", sourceLocation: sourceLocation) { await self.status == status }
+        await lastReport?.value
     }
 }
 

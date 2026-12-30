@@ -4,9 +4,9 @@
 
 ## From output to a frame
 
-The client reads shell output on its own actor and never waits for the view. After each read, it applies the bytes to its `Terminal` and offers a reader's copy of it, which `Terminal.snapshot()` makes, to the view's `OutputMailbox`. The new copy replaces any copy still waiting there, and at most one wakeup to the main actor is queued at a time. Each frame starts by taking whatever is waiting, before it measures its layout, so it shows everything that arrived before it started and a held grid that the output completes releases in the same frame. A resize reaches the view the same way, as the server's answer or as an app PTY's own resize, so no screen from before it can draw after it.
+The client reads shell output on its own actor and never waits for the view. After each read, it applies the bytes to its `Terminal` and offers the view an update through the view's `OutputMailbox`: a reader's copy of the terminal, which `Terminal.snapshot()` makes, and the client's status. The new update replaces any still waiting there, and at most one wakeup to the main actor is queued at a time. Each frame starts by taking whatever is waiting, before it measures its layout, so it shows everything that arrived before it started and a held grid that the output completes releases in the same frame. A resize reaches the view the same way, as the server's answer or as an app PTY's own resize, so no screen from before it can draw after it.
 
-Some updates have to arrive in order rather than as the latest copy. These are the start and end of synchronized output, replay, shell replacement and exit. The view presents any waiting output before it applies one of them.
+Each update stands on its own, so a view that skips some still shows the client as it is. A terminal counts the replays that have rebuilt it and the new shells that have taken it, so its viewport tells content that started over from the program's next output by the counts of what it shows.
 
 ## When a frame draws
 
@@ -60,7 +60,7 @@ The pacer owns the view's only display link and runs it only while something nee
 
 - **Ticks.** A change it schedules needs them until the first refresh after it arrives, which keeps the grid current. Once that time comes, every tick draws until a frame leaves the next change for later, so a fade or a switch ends only on a frame that drew. When output waits to draw for that refresh, its frame carries the fade's step. A frame that couldn't draw, such as one with no drawable, draws on the next tick, unless another frame draws first and shows it.
 - **Rates.** A fade takes ticks at 30 to 60 Hz because an opacity fade looks smooth at 60 Hz. Motion looks smooth only at the display's own rate, so while a frame says it `moves`, as find's pop and a drag scrolling the selection do, the ticks come at that rate, as output's do. A cursor's switch takes one. Between them a lenient dispatch timer sleeps until the next change, or until held synchronized output must show.
-- **Synchronized output.** `SynchronizedOutputGate` holds output from the start of synchronized output until it ends, or for at most a second after the first update it held, and the frame drawn then takes it.
+- **Synchronized output.** `SynchronizedOutputGate` holds output from the start of synchronized output until it ends, or for at most a second after the first update it held, and the frame drawn then takes it. A view that shows nothing yet takes its first output at once.
 
 ### Hidden, new and covered views
 

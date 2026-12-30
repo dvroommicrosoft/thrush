@@ -346,7 +346,8 @@ import ThrushFixtures
     #expect(named(viewport.release(at(2, 3), modifiers: .shift)) == "none")
     // A replay starts its reports afresh too.
     _ = viewport.press(1, at(2, 3))
-    viewport.replace(terminal.snapshot())
+    terminal = Terminal(resuming: terminal)
+    viewport.display(terminal.snapshot())
     #expect(named(viewport.release(at(2, 3), modifiers: .shift)) == "none")
 }
 
@@ -651,27 +652,17 @@ import ThrushFixtures
     #expect(!pressed && viewport.engagedLink == nil)
 }
 
-@Test func aReplayLetsGoOfTheLinksOfTheTerminalItReplaces() throws {
-    func linking(to uri: String) -> Terminal {
-        let terminal = Terminal(columns: 20, rows: 3,
-                                "\(esc)]8;;\(uri)\u{7}docs\(esc)]8;;\u{7}\r\none\r\ntwo\r\nthree\r\n$ ")
-        return terminal
-    }
-    let old = linking(to: "https://old.example"), next = linking(to: "https://new.example")
-    var viewport = mac(old)
-    viewport.scroll(by: -viewport.historyCount * viewport.rowHeight)
-    var hit = viewport.link(at: at(0, 1))
-    let held = try #require(hit)
-
-    // The replay keeps the person's place, and numbers its own links from the start, so the same number is
-    // another link there.
-    for replacement in [Viewport.Replacement.replay, .newShell] {
-        viewport.holdLink(held.number, lifted: true)
-        viewport.replace(next.snapshot(), as: replacement)
-        hit = viewport.link(at: at(0, 1))
-        #expect(viewport.top == 0 && hit?.number == held.number && hit?.link.uri == "https://new.example")
-        #expect(viewport.engagedLink == nil)
-        viewport.engageLink(at: nil, linkModifier: false)
-        #expect(viewport.engagedLink == nil)
-    }
+/// A replay opens its links again, and once the table frees the numbers it replaced, an old one can name another link,
+/// so a link held or pointed at lets go.
+@Test func aReplayLetsGoOfTheLinkItHolds() throws {
+    let files = (0..<100).map { "\(esc)]8;;file:///\($0)\u{7}\($0)\(esc)]8;;\u{7}" }
+    var terminal = Terminal(columns: 40, rows: 30, files.joined(separator: " "))
+    var viewport = mac(terminal)
+    let hit = viewport.link(at: at(0, 0))
+    viewport.holdLink(try #require(hit).number, lifted: true)
+    let replay = terminal.replay()
+    terminal.prepareForReplay(at: terminal.size)
+    _ = terminal.write(replay)
+    viewport.display(terminal.snapshot())
+    #expect(viewport.engagedLink == nil)
 }

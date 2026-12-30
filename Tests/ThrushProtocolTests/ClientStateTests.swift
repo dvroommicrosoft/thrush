@@ -63,7 +63,7 @@ struct ClientStateTests {
     /// does: for 50 ms and until the program writes, but 250 ms at most unless it's sure to draw, then sends only the
     /// newest that waited.
     @Test func restsAfterEachGridItsPTYTakes() {
-        var client = Client(state: ClientState(paces: true))
+        var client = Client(state: ClientState(pty: true))
         for event in [.attach(reclaim: false), .opened(attachment: 1), .ready(attachment: 1, resumed: false)] as [ClientState.Event] {
             _ = client(event)
         }
@@ -342,7 +342,7 @@ struct ClientStateTests {
 
     /// One event can start both a rest and the wait for a prompt, and the rest's end doesn't type the command.
     @Test func aRestsEndLeavesTheCommandWaitingForItsPrompt() {
-        var client = Client(state: ClientState(command: true, paces: true))
+        var client = Client(state: ClientState(command: true, pty: true))
         _ = client(.attach(reclaim: false))
         _ = client(.fit(size(90, 24)))
         let actions = client(.ready(attachment: 1, resumed: false))

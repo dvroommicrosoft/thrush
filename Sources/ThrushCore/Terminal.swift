@@ -175,6 +175,9 @@ public struct Terminal: Sendable {
     private(set) var characterSets = CharacterSets()
     /// Advances with every change a view would show, so a view that has drawn one generation can skip it.
     package private(set) var generation: UInt64 = 0
+    /// How many replays have rebuilt it, the first as its first shell opens, and how many new shells have taken it since.
+    /// A view compares them with what it shows, so content that started over is never taken for the program's next output.
+    package private(set) var replays: UInt64 = 0, newShells: UInt64 = 0
     // Printed text runs up to the cursor until a control function is performed. Until then a combining
     // mark or the rest of an emoji sequence joins the last character, and REP repeats it. A sequence that
     // is incomplete or ignored keeps the run.
@@ -220,6 +223,8 @@ public struct Terminal: Sendable {
         next.appearance = appearance
         next.cellPixels = cellPixels
         next.generation = generation &+ 1
+        next.replays = replays &+ (includingCurrentShell ? 0 : 1)
+        next.newShells = newShells &+ (includingCurrentShell ? 1 : 0)
         self = next
     }
 

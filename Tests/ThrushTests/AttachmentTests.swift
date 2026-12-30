@@ -18,8 +18,7 @@ import ThrushFixtures
         if let input = event.semanticInput {
             try await actor.send(input)
         } else {
-            try peer.send(event.bytes)
-            #expect(try await actor.nextChange() == .output)
+            try await peer.send(event.bytes, to: actor)
             try event.verify(await actor.snapshot())
         }
     }
@@ -28,9 +27,9 @@ import ThrushFixtures
     #expect(peer.receivedBinary == sent.map { String(decoding: $0, as: UTF8.self) })
 }
 
-/// A view that hides ends its client's read, and what was typed on the old socket goes nowhere. When it shows again,
-/// the screen it had stays until the replay takes its place.
-@Test func detachingEndsAReadAndDropsWhatWasTyped() async throws {
+/// What was typed on a socket the client let go of goes nowhere. When the client attaches again, the screen it had stays
+/// until the replay takes its place.
+@Test func detachingDropsWhatWasTyped() async throws {
     let peer = try await ShellTestPeer()
     defer { peer.stop() }
     let client = peer.client(), actor = client.actor
@@ -38,18 +37,16 @@ import ThrushFixtures
     try await peer.send("before", to: actor)
     peer.resumeNextAttachment = true
     func hideAndShow(_ actor: isolated ClientActor) async {
-        // Each immediate task enters the actor and stops at its first wait, so both are under way as it detaches.
-        let read = Task.immediate { try await actor.nextChange() }
+        // The immediate task enters the actor and stops at its first wait, so the write is under way as it detaches.
         let typed = Task.immediate { try await actor.send(.text("stale")) }
         actor.detach()
         actor.attach()
-        await #expect(throws: (any Error).self) { try await read.value }
         await #expect(throws: CancellationError.self) { try await typed.value }
     }
     await hideAndShow(actor)
-    #expect(try await actor.nextChange() == .ready(resumed: true))
+    try await actor.reaches(.resuming)
     #expect(await actor.text(inRow: 0) == "before")
-    try await peer.send("after", to: actor, as: .replay)
+    try await peer.send("after", to: actor)
     #expect(await actor.text(inRow: 0) == "after")
     try await actor.send(.text("fresh"))
     try await waitFor("The shell must hear what's typed next.") { !peer.receivedBinary.isEmpty }
@@ -65,19 +62,19 @@ import ThrushFixtures
     try await peer.attach(actor)
     try await peer.send("before", to: actor)
     peer.displace()
-    #expect(try await actor.nextChange() == .displaced)
+    try await actor.reaches(.displaced)
     await actor.setFocused(true)
     await actor.detach()
-    #expect(await !actor.attach())
+    await actor.attach()
     await #expect(throws: (any Error).self) { try await actor.send(.focus(true)) }
     #expect(await actor.status == .displaced && peer.opens == 1)
 
     peer.resumeNextAttachment = true
-    try #require(await actor.attach(reclaim: true))
+    await actor.attach(reclaim: true)
     try await actor.send(.key(.up))
-    #expect(try await actor.nextChange() == .ready(resumed: true))
+    try await actor.reaches(.resuming)
     #expect(await actor.text(inRow: 0) == "before" && peer.receivedBinary.isEmpty)
-    try await peer.send("\(esc)[?1h", to: actor, as: .replay)
+    try await peer.send("\(esc)[?1h", to: actor)
     try await waitFor("The shell must hear the key.") { !peer.receivedBinary.isEmpty }
     #expect(peer.receivedBinary == ["\(esc)OA"])
 }
@@ -92,11 +89,11 @@ import ThrushFixtures
     try await peer.send("one\r\ntwo\r\n$", to: actor)
     await actor.detach()
     peer.sendsReady = false
-    try #require(await actor.attach())
+    await actor.attach()
     try await actor.send(.text("stale"))
     try await waitFor("The socket must open.") { peer.opens == 2 }
     try peer.sendReady()
-    #expect(try await actor.nextChange() == .replaced)
+    try await actor.reaches(.connected)
 
     func history() async -> [String] { await actor.snapshot().history.map(\.text) }
     #expect(await history() == ["one", "two", "$"])
@@ -105,7 +102,7 @@ import ThrushFixtures
     #expect(peer.receivedBinary == ["\(esc)[A"])
     // A replay of the new shell leaves the old one's history alone.
     try peer.send(control: #"{"type":"ready","resumed":true}"#)
-    try await peer.send("new$ ", to: actor, as: .replay)
+    try await peer.send("new$ ", to: actor)
     #expect(await history() == ["one", "two", "$"])
     #expect(await actor.text(inRow: 0) == "new$ ")
 }
@@ -143,7 +140,7 @@ private actor RetryClock {
         latest.withLock { $0 = task }
         return task
     }
-    #expect(try await actor.nextChange() == .ready(resumed: false))
+    try await actor.reaches(.connected)
     let writes = Mutex<[String]>([])
     await actor.trace(inputWrites: { bytes in writes.withLock { $0.append(String(decoding: bytes, as: UTF8.self)) } })
     peer.resumeNextAttachment = true
@@ -152,20 +149,17 @@ private actor RetryClock {
     await clock.pause()
     latest.withLock { $0 }?.cancel(with: .goingAway, reason: nil)
     await #expect(throws: (any Error).self) { try await actor.send(.text("uncertain")) }
-    #expect(try await actor.nextChange() == .reconnecting)
     try await waitFor("The client must wait to retry.") { await clock.waiting == 1 }
     try await actor.send(.key(.up))
     try await waitFor("The key must try again at once.") { await clock.waiting == 2 }
     try await actor.send(.paste("a\nb"))
     try await waitFor("The paste must try again at once.") { await clock.waiting == 3 }
     await clock.advance()
-    var change: ClientActor.Change
-    repeat { change = try await actor.nextChange() } while change == .reconnecting
-    #expect(change == .ready(resumed: true))
+    try await actor.reaches(.resuming)
     try await actor.send(.key(.left))
     #expect(writes.withLock { $0 } == ["uncertain"])
 
-    try await peer.send("\(esc)[?1h\(esc)[?2004h", to: actor, as: .replay)
+    try await peer.send("\(esc)[?1h\(esc)[?2004h", to: actor)
     let typed = ["\(esc)OA", "\(esc)[200~a\rb\(esc)[201~", "\(esc)OD"]
     try await waitFor("The shell must hear every key.") { peer.receivedBinary.count == typed.count }
     #expect(peer.receivedBinary == typed)
@@ -179,19 +173,16 @@ private actor RetryClock {
     let clock = RetryClock()
     let actor = await ClientActor(size: .init(columns: 16, rows: 3), sleep: { _ in await clock.sleep() },
                                   makeSocket: peer.socket)
-    #expect(try await actor.nextChange() == .ready(resumed: false))
+    try await actor.reaches(.connected)
     await clock.pause()
     peer.drop()
-    #expect(try await actor.nextChange() == .reconnecting)
-    let read = Task { try await actor.nextChange() }
     try await waitFor("The client must wait to retry.") { await clock.waiting == 1 }
     let attempts = await actor.socketAttempts
     await actor.detach()
     await clock.advance()
-    await #expect(throws: (any Error).self) { try await read.value }
     #expect(await actor.status == .idle)
     #expect(await actor.socketAttempts == attempts)
     peer.resumeNextAttachment = true
-    try #require(await actor.attach())
-    #expect(try await actor.nextChange() == .ready(resumed: true))
+    await actor.attach()
+    try await actor.reaches(.resuming)
 }

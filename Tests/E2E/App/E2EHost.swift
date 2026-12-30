@@ -83,7 +83,7 @@ final class E2EHost: ObservableObject {
     /// The client the sample's view shows.
     private(set) var client: TerminalClient?
     private(set) var hasUsableClient = false
-    var onReady: ((Bool) -> Void)?
+    var onReady: (() -> Void)?
     /// Hears each of the program's writes as the view takes it.
     var onOutput: (() -> Void)?
     #if os(macOS)
@@ -169,12 +169,12 @@ final class E2EHost: ObservableObject {
     private func observe(_ change: TerminalView.Probe.Change) {
         guard let client else { return }
         switch change {
-        case .ready(let resumed):
+        case .ready:
             if options.test == .glyphs {
                 view.selection = .init(anchor: .init(row: 1, column: 2), head: .init(row: 1, column: 2))
             }
-            if !resumed { markClientUsable(client) }
-            onReady?(resumed)
+            markClientUsable(client)
+            onReady?()
         case .output:
             markClientUsable(client)
             onOutput?()

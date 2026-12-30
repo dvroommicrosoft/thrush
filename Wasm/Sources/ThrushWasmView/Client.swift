@@ -3,12 +3,12 @@ import ThrushProtocol
 
 // Each TerminalClient drives its state in the same module as the view. Bytes stay with the driver.
 
-/// Makes a client's state, which has a command to type at its shell's first prompt when `command` is true, and paces
-/// the grids it sends when `paces` is, for a program it reaches through the app's PTY.
+/// Makes a client's state, which has a command to type at its shell's first prompt when `command` is true, and reaches
+/// its program through the app's PTY when `pty` is.
 @_expose(wasm, "client_new")
-func newClient(command: Bool, paces: Bool) -> UnsafeMutablePointer<ClientState> {
+func newClient(command: Bool, pty: Bool) -> UnsafeMutablePointer<ClientState> {
     let state = UnsafeMutablePointer<ClientState>.allocate(capacity: 1)
-    state.initialize(to: ClientState(command: command, paces: paces))
+    state.initialize(to: ClientState(command: command, pty: pty))
     return state
 }
 

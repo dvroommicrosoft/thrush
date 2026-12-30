@@ -396,7 +396,6 @@ public final class TerminalServer: @unchecked Sendable {
     }
 
     private func accept(_ socket: NWConnection) {
-        guard connections.count < 32 else { socket.cancel(); return }
         attachments += 1
         let a = attachments
         let connection = Connection(socket)

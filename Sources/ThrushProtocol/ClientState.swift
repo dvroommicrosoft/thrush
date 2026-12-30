@@ -31,7 +31,7 @@ package struct ClientState: Sendable {
         /// A view attaches the client, or attaches it again as a person comes back to it. `reclaim` is a person's
         /// deliberate act, which takes a displaced shell back.
         case attach(reclaim: Bool)
-        /// No view holds the client any longer.
+        /// No view holds the client any longer. An app's PTY has no server to come back to, so its client reads on.
         case detach
         /// The socket opened, which a driver reports before anything the server sends on it.
         case opened(attachment: Int)
@@ -131,10 +131,10 @@ package struct ClientState: Sendable {
     /// Whether the client holds a socket, open or opening.
     private var socket: Bool { status == .connecting || status == .resuming || status == .connected || status == .closing }
 
-    /// A client that `paces` reaches its program through the app's PTY.
-    package init(command: Bool = false, paces: Bool = false) {
+    /// A client reaches its program over a socket, or through the app's `pty`.
+    package init(command: Bool = false, pty: Bool = false) {
         self.command = command
-        if paces { pacer = GridPacer(size: sent) }
+        if pty { pacer = GridPacer(size: sent) }
     }
 
     package mutating func handle(_ event: Event, _ perform: (Action) -> Void) {
@@ -144,7 +144,7 @@ package struct ClientState: Sendable {
             // A person who comes back to a client that waits to try again doesn't wait out the delay.
             if status == .idle || status == .waiting || (status == .displaced && reclaim) { connect(perform) }
         case .detach:
-            if status != .displaced && status != .closing && status != .closed { park(.idle, perform) }
+            if pacer == nil && status != .displaced && status != .closing && status != .closed { park(.idle, perform) }
         case .opened(let a):
             guard a == attachment else { return }
             opened = true

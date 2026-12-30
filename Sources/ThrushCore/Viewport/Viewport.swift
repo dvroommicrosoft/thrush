@@ -108,6 +108,8 @@ package struct Viewport {
     package private(set) var isResizedAhead = false
     /// The content that showed when a delete key went out, until content that changes it shows.
     var beforeDelete: Box?
+    /// The new shells and replays the content that last showed had seen, even once the view lets go of it.
+    private var newShells: UInt64 = 0, replays: UInt64 = 0
 
     package init(lifts: Bool = false) { self.lifts = lifts }
 
@@ -213,10 +215,10 @@ package struct Viewport {
         isResizedAhead = true
     }
 
-    /// The content changes.
+    /// The content changes, to the program's next output, or to what a resize, a replay or a new shell makes of it.
     package mutating func display(_ next: consuming Terminal) {
-        let ahead = isResizedAhead
-        isResizedAhead = false
+        let isReplay = next.replays != replays, isNewShell = next.newShells != newShells, ahead = isResizedAhead
+        (replays, newShells, isResizedAhead) = (next.replays, next.newShells, false)
         // A copy resized ahead numbers its rows apart from the program's terminal, so the next content's rows could
         // match ones built or read here. Its lines are the same ones, so your place and the selection follow them
         // as they follow a resize.
@@ -224,28 +226,35 @@ package struct Viewport {
             rows.reset()
             finder.reset()
         }
-        // A program that changes how it tracks the pointer hears it afresh.
-        if box?.terminal.modes.mouseTracking != next.modes.mouseTracking { forgetPointer() }
+        // A program that changes how it tracks the pointer hears it afresh, and so does one that starts over.
+        if isReplay || isNewShell || box?.terminal.modes.mouseTracking != next.modes.mouseTracking { forgetPointer() }
+        // A replay opens its links again, so an old link's number can name another once the table frees it.
+        if isReplay { (menuLink, pointedLink) = (nil, nil) }
         // A reset starts both screens over, with new rows and links that can take old links' numbers.
         guard let old = box, old.terminal.isAlternate == next.isAlternate, old.terminal.resets == next.resets else {
             return switchScreen(to: next)
         }
         let holds = holdsPlace
         let place = lineAtTop
-        let resized = ahead || old.terminal.size != next.size
         let discarded = max(0, next.history.evictedRows &- old.terminal.history.evictedRows)
         let content = Box(next)
         box = content
         var row = place.row
-        if resized {
+        if ahead || isReplay || old.terminal.size != content.terminal.size {
+            // Every row is new, so what was on one follows its line's text.
             endPress()
             clearOverlays()
             if holds || selection != nil || currentMatchStart != nil {
-                let before = Lines(old.terminal), after = Lines(box!.terminal, numberedLike: before)
-                func find(_ cell: Cell) -> Cell? { after.cell(of: cell, from: before, nearest: true) }
-                row = after.row(of: row, from: before, nearest: true)
+                let before = Lines(old.terminal), after = Lines(content.terminal, numberedLike: before)
+                func find(_ cell: Cell) -> Cell? { after.cell(of: cell, from: before, nearest: !isReplay) }
+                row = after.row(of: row, from: before, nearest: !isReplay)
                 if let range = selection {
                     selection = find(range.anchor).flatMap { a in find(range.head).map { .init(anchor: a, head: $0) } }
+                    // A replay can lack lines between the ends, and the selection is only ever the text a person chose.
+                    if isReplay, let found = selection,
+                       !content.terminal.text(in: found).utf8.elementsEqual(old.terminal.text(in: range).utf8) {
+                        selection = nil
+                    }
                 }
                 currentMatchStart = currentMatchStart.flatMap(find)
             }
@@ -266,74 +275,27 @@ package struct Viewport {
             fadeErased(in: content.terminal)
             updateMatches(from: old, discarded: discarded)
         }
+        if isNewShell {
+            // The last shell's rows keep their places in history, all but the blank ones that ended its screen, which
+            // history loses without evicting any, so find's matches can't follow from what it evicted.
+            endPress()
+            clearOverlays()
+            let history = content.terminal.history.count
+            if let range = selection, max(range.anchor.row, range.head.row) >= history { selection = nil }
+            if let start = currentMatchStart, start.row >= history { currentMatchStart = nil }
+            findMatches()
+        }
         restore(place, at: row, holdingPlace: holds, from: old)
-    }
-
-    /// What new content is, when it isn't the program's next output.
-    package enum Replacement {
-        /// A replay, where the viewport finds the person's place again.
-        case replay
-        /// A new shell's screen below the previous shell's, whose rows keep their places in history.
-        case newShell
     }
 
     /// Shows `next` unless it would lower the lift, and returns whether it did. A view animating the lift holds content
     /// that would lower it until the animation ends.
-    package mutating func showIfLiftHolds(_ next: consuming Terminal, as replacement: Replacement? = nil) -> Bool {
+    package mutating func showIfLiftHolds(_ next: consuming Terminal) -> Bool {
         var after = self
-        after.show(next, as: replacement)
+        after.display(next)
         guard after.lift >= lift else { return false }
         self = after
         return true
-    }
-
-    /// Shows the program's next output, or what replaces it.
-    package mutating func show(_ next: consuming Terminal, as replacement: Replacement?) {
-        if let replacement { replace(next, as: replacement) } else { display(next) }
-    }
-
-    package mutating func replace(_ next: consuming Terminal, as replacement: Replacement = .replay) {
-        // The next terminal's row generations count on their own, so its rows could match ones built or read here.
-        isResizedAhead = false
-        rows.reset()
-        finder.reset()
-        forgetPointer()
-        // It numbers its links afresh too, so a link held or engaged here could name a different one there.
-        (menuLink, pointedLink) = (nil, nil)
-        endPress()
-        clearOverlays()
-        if replacement == .newShell {
-            // The previous shell's rows keep their positions in history, including identical prompts.
-            let history = next.history.count
-            display(next)
-            if let range = selection, max(range.anchor.row, range.head.row) >= history {
-                selection = nil // The old screen's unused trailing rows were discarded.
-            }
-            if let start = currentMatchStart, start.row >= history { currentMatchStart = nil }
-            // History can lose those rows without evicting any, so the matches can't follow from what it evicted.
-            return findMatches()
-        }
-        // Serialized replay has its own history indexes. Identify surviving rows by their logical text. A view holding
-        // nothing goes to the latest without reading every line of both terminals, the common reconnect.
-        let holds = holdsPlace
-        guard let old = box, old.terminal.isAlternate == next.isAlternate,
-              holds || selection != nil || currentMatchStart != nil
-        else { return switchScreen(to: next) }
-
-        let place = lineAtTop
-        let previous = selection
-        box = Box(next)
-        let before = Lines(old.terminal), after = Lines(box!.terminal, numberedLike: before)
-        func find(_ cell: Cell) -> Cell? { after.cell(of: cell, from: before, nearest: false) }
-        selection = nil
-        restore(place, at: after.row(of: place.row, from: before, nearest: false), holdingPlace: holds, from: old)
-        currentMatchStart = currentMatchStart.flatMap(find)
-        findMatches()
-
-        guard let previous, let a = find(previous.anchor), let b = find(previous.head) else { return }
-        let candidate = Selection(anchor: a, head: b)
-        let text = box!.terminal.text(in: candidate)
-        if text.utf8.elementsEqual(old.terminal.text(in: previous).utf8) { selection = candidate }
     }
 
     // MARK: Scrolls

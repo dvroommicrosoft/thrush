@@ -56,13 +56,9 @@ func aShellReportsItsFolder(shell: ScriptedShell) async throws {
 /// ends a shell with a running program to make room for another.
 @Test(arguments: ScriptedShell.all)
 func aShellNamesItsRunningProgram(shell: ScriptedShell) async throws {
-    // The program makes no change, so each look types a space, whose echo brings in what the server said before it.
     func expectProgram(_ program: String?, in client: TerminalClient, sourceLocation: SourceLocation = #_sourceLocation) async throws {
         try await waitFor("The program must be \(program ?? "none").", sourceLocation: sourceLocation) {
-            try await Task.sleep(for: .milliseconds(150))
-            try await client.actor.type(" ")
-            while try await client.actor.nextChange() != .output {}
-            return await client.program == program
+            await client.program == program
         }
     }
     try await shell.serve { server in
@@ -83,7 +79,6 @@ func aShellNamesItsRunningProgram(shell: ScriptedShell) async throws {
         try await Task.sleep(for: .milliseconds(300))
         let other = await server.client()
         await other.actor.attach()
-        #expect(try await other.actor.nextChange() == .reconnecting)
         try await waitFor("The other client must hear that the server is full.") { await other.status == .full }
         await other.actor.detach()
 
@@ -91,20 +86,15 @@ func aShellNamesItsRunningProgram(shell: ScriptedShell) async throws {
         try await waitFor("The script must run tail.") { !FileManager.default.fileExists(atPath: awake.path) }
         try await Task.sleep(for: .milliseconds(300))
         let second = await server.client(id: id)
-        try await second.actor.open(resumed: true)
-        // The answer to a resize brings in the program after the replay, with no input to make the server look.
-        try await second.actor.sendResize(to: .init(columns: 100, rows: 30))
-        #expect(try await second.actor.nextChange() == .output)
-        #expect(await second.program == "tail")
+        // The server says so as the client comes back, with no input to make it look.
+        try await second.actor.open()
+        try await expectProgram("tail", in: second)
         try await second.actor.type("\u{3}")
         try await expectProgram(nil, in: second)
 
         // A program that starts after the server last looked and writes nothing, as one can on a busy Mac, is still heard.
         try await second.actor.type("sleep 0.3; tail -n0 -f nap\r")
-        try await Task.sleep(for: .seconds(1))
-        try await second.actor.sendResize(to: .init(columns: 90, rows: 30))
-        try await second.actor.read { $0.size.columns == 90 }
-        #expect(await second.program == "tail")
+        try await expectProgram("tail", in: second)
         await second.close()
     }
 }
@@ -223,7 +213,7 @@ private enum WidePrompt {
 
         let second = await ClientActor(url: server.url(), id: id)
         try await second.sendResize(to: narrow)
-        try await second.open(resumed: true)
+        try await second.open()
         #expect(await second.snapshot().lines == screen.lines)
         try await second.sendResize(to: .init(columns: 80, rows: 24))
         try await second.read { $0.size.columns == 80 && WidePrompt.isWhole(in: $0) }
@@ -240,8 +230,6 @@ private enum WidePrompt {
         try await client.open()
         try await client.type(WidePrompt.command(before: "$(sleep 0.4)"))
         try await client.read(until: WidePrompt.isWhole)
-        // The view reads output as it comes, while the motion resizes.
-        let reader = Task { while (try? await client.nextChange()) != nil {} }
         for (from, to) in [(80, 40), (40, 80), (80, 40), (40, 80)] {
             // 0.7 s at 120 Hz, eased in and out as a split's motion is.
             for frame in 1...84 {
@@ -258,7 +246,6 @@ private enum WidePrompt {
             let terminal = await client.terminal
             #expect(WidePrompt.isWhole(in: terminal), "From \(from) to \(to) columns the screen shows \(terminal.lines)")
         }
-        reader.cancel()
         await client.closeShell()
     }
 }

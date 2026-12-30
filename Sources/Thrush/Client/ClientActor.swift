@@ -1,51 +1,25 @@
 import Foundation
-import Synchronization
 import ThrushCore
 import ThrushProtocol
 
 /// Drives a client's ``ClientState``. It owns the terminal, the input that waits for a shell and the connection to the
 /// shell, performs each action the state decides on and tells the view what changed.
 package actor ClientActor {
-    /// Changes a client sends to its visible view or headless reader.
-    package enum Change: Equatable, Sendable {
-        /// The WebSocket dropped, and the client waits to try again.
-        case reconnecting
-        /// Another WebSocket attachment took over the shell.
-        case displaced
-        /// The shell opened. A resumed WebSocket delivers its replay next.
-        case ready(resumed: Bool)
-        /// The old shell expired. Its normal screen is in history and the new shell accepts input.
-        case replaced
-        /// The terminal applied new program output, or a resize the shell answered.
-        case output
-        /// The terminal applied the WebSocket server's complete replay.
-        case replay
-        /// The client closed. Its final screen stays.
-        case closed
-    }
-
     package typealias Status = ClientState.Status
 
-    enum ConnectionError: Error {
-        case concurrentRead, inactiveConnection
-    }
+    enum ConnectionError: Error { case inactiveConnection }
 
     /// Connects the client to its shell, over a WebSocket or the app's own PTY, and reports what happens as
     /// ``ClientState`` events. Each connection runs on its client's actor.
     protocol Connection: AnyObject {
         /// Whether the shell outlives its connection, so ending it while none is open takes a new one.
         var canReattach: Bool { get }
-        /// Connects for `attachment`.
+        /// Connects for `attachment`, then reads what the shell sends on its own.
         func connect(attachment: Int, at size: Terminal.Size, in client: isolated ClientActor)
         /// Lets go of the connection. Returns the work that finishes letting go, if any remains.
         func disconnect(in client: isolated ClientActor) -> Task<Void, Error>?
         /// Queues a write on the connection, or returns nil when there's none.
         func write(_ write: Write, in client: isolated ClientActor) -> Task<Void, Error>?
-        /// Waits for what the shell sends next and hands it to the client.
-        func receive(in client: isolated ClientActor) async throws
-        func detach(in client: isolated ClientActor)
-        /// The app released the client while a suspended reader may still hold its actor.
-        func release(in client: isolated ClientActor) async
     }
 
     enum Write: Sendable {
@@ -56,10 +30,6 @@ package actor ClientActor {
     private var state: ClientState
     package var status: Status { state.status }
     package internal(set) var terminal: Terminal
-    // A native action may still be queued for the screen displayed before a replacement.
-    var shellRevision: UInt64 = 0
-    /// Whether bytes arrived that no update has carried yet.
-    var pendingBytes = false
     /// The terminal applies every byte in the same turn that receives it.
     package private(set) var receivedBytes = 0
     /// Includes failed opens and retries.
@@ -75,7 +45,6 @@ package actor ClientActor {
     var program: String?
     /// Typed input that waits for a shell, encoded only once it can be sent.
     private var held: [Terminal.Input] = []
-    private(set) var hasScreen = false
     /// What the program made happen since the app last heard. The client takes it from the terminal as each write
     /// returns, since the next write starts over.
     private var unheard = Terminal.Events()
@@ -89,23 +58,15 @@ package actor ClientActor {
     /// What the client types at the first prompt of the shell it starts, while its state says it has yet to.
     private let command: String?
 
-    /// Each view that attaches the client begins a lifetime on the main actor, and only the newest view's attach and
-    /// detach count. So a view SwiftUI removes as another takes the client, as when a tab moves to another window,
-    /// leaves the client attached whichever of the two SwiftUI updates first.
-    private let viewLifetimes = Atomic<UInt64>(0)
-
-    /// Changes go only to a view that holds the client. Attaching or detaching it ends the reads begun before, which
-    /// carry the count of views attached and detached they began in.
-    private var attached = false
-    private var changes: [Change] = []
-    private var viewChanges: UInt64 = 0
-    private var reading = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    /// The view that holds the client, which hears its newest update.
+    private var view: OutputMailbox?
+    /// How many times the program has written since the view attached, replays aside.
+    private var writes: UInt64 = 0
 
     private let observer: TerminalClient.MetadataObserver?
     /// What the app last heard, or hears once the last report reaches it.
     private var reported = TerminalClient.Metadata()
-    private var lastReport: Task<Void, Never>?
+    private(set) var lastReport: Task<Void, Never>?
     /// The local addresses programs print. Reading the screen for them costs more than a read of a flood's output, so
     /// the client reads it a moment after output arrives, at most ten times a second.
     private var localAddresses = LocalAddresses()
@@ -119,62 +80,47 @@ package actor ClientActor {
         self.sleep = sleep
         self.observer = observer
         self.command = command
-        state = ClientState(command: command != nil, paces: connection is PTYConnection)
+        state = ClientState(command: command != nil, pty: connection is PTYConnection)
         terminal = Terminal(size: size ?? .init(columns: 80, rows: 24), palette: palette, historyLimit: historyLimit)
     }
 
-    /// Attaches the client. Returns true when its status changes, as when it starts opening.
-    /// Only the person can reclaim a displaced shell. A closed client stays closed.
-    @discardableResult
-    package func attach(reclaim: Bool = false) -> Bool {
-        restartReads(attached: true)
-        let before = status
-        handle(.attach(reclaim: reclaim))
-        return status != before
+    /// Attaches the client. Only the person can reclaim a displaced shell, and a closed client stays closed.
+    package func attach(reclaim: Bool = false) { handle(.attach(reclaim: reclaim)) }
+
+    /// Attaches the client for the view whose mailbox this is, which hears where the client is now and each change after,
+    /// unless another view has taken the client since.
+    func attach(_ view: OutputMailbox, palette: Terminal.Palette, cursor: Terminal.RGB,
+                cellPixels: (width: Int, height: Int)?) async {
+        guard !view.isRetired else { return }
+        let report = terminal.setPalette(palette, cursor: cursor)
+        terminal.cellPixels = cellPixels
+        if self.view !== view { (self.view, writes) = (view, 0) }
+        attach()
+        // An app's PTY kept its shell while the view was hidden, so that shell hears a new appearance now.
+        if let report { try? await send(report) }
     }
 
-    /// Detaches the client, unless a view other than the one whose `lifetime` this is attached it since.
-    package func detach(lifetime: UInt64? = nil) {
-        if let lifetime, !isNewest(lifetime) { return }
-        restartReads(attached: false)
-        connection.detach(in: self)
+    package func detach() { handle(.detach) }
+
+    /// Detaches the client from the view whose mailbox this is, unless another view has taken it since.
+    func detach(_ view: OutputMailbox) {
+        guard !view.isRetired else { return }
+        self.view = nil
+        detach()
     }
 
-    /// Begins the lifetime of a view that attaches the client, which its attach and detach name.
-    nonisolated func beginViewLifetime() -> UInt64 { viewLifetimes.wrappingAdd(1, ordering: .relaxed).newValue }
-
-    /// Whether `lifetime` is the newest view's.
-    func isNewest(_ lifetime: UInt64) -> Bool { viewLifetimes.load(ordering: .relaxed) == lifetime }
-
-    private func restartReads(attached: Bool) {
-        self.attached = attached
-        changes.removeAll()
-        viewChanges &+= 1
-        reading = false
-        wake()
-    }
-
-    /// The view owns one reader of changes while visible.
-    package func nextChange() async throws -> Change {
-        guard !reading else { throw ConnectionError.concurrentRead }
-        reading = true
-        let stamp = viewChanges
-        defer { if viewChanges == stamp { reading = false } }
-        while true {
-            try Task.checkCancellation()
-            guard viewChanges == stamp else { throw CancellationError() }
-            if !changes.isEmpty { return changes.removeFirst() }
-            switch status {
-            case .idle, .displaced, .closed: throw ConnectionError.inactiveConnection
-            case .waiting, .closing: await waitForChange()
-            case .connecting, .resuming, .connected: try await connection.receive(in: self)
-            }
-        }
+    /// Hands the view that holds the client its newest update, unless the view has it.
+    private func updateView() {
+        guard let view else { return }
+        if let newest = view.newest, newest.status == status, newest.writes == writes,
+           newest.terminal.generation == terminal.generation { return }
+        view.offer(.init(terminal: terminal.snapshot(), status: status, writes: writes))
     }
 
     /// Encodes input using the program's current modes. Typed input waits for a shell that's opening or coming back.
-    package func send(_ input: Terminal.Input, forShell revision: UInt64? = nil) async throws {
-        if let revision, revision != shellRevision { return }
+    /// Input for `shell`, the one a view showed as it was typed, goes nowhere once a new shell has taken its place.
+    package func send(_ input: Terminal.Input, forShell shell: UInt64? = nil) async throws {
+        if let shell, shell != terminal.newShells { return }
         let count: Int, typed: Bool
         switch input {
         case .text(let text), .paste(let text): (count, typed) = (text.utf8.count, true)
@@ -189,7 +135,7 @@ package actor ClientActor {
     package func sendResize(to size: Terminal.Size) async throws {
         for write in handle(.fit(size)) { try await write.value }
         // A PTY's answer lands as its write finishes.
-        await publishMetadata()
+        await lastReport?.value
     }
 
     /// How long closing waits on a server that doesn't answer.
@@ -212,12 +158,13 @@ package actor ClientActor {
         }
         for await _ in finished {}
         limit.cancel()
-        await publishMetadata()
+        await lastReport?.value
     }
 
-    func releaseClient() async {
-        restartReads(attached: false)
-        await connection.release(in: self)
+    /// The app let go of the client. Its server keeps the shell, and an app's PTY, which only the client held, closes.
+    func releaseClient() {
+        view = nil
+        handle(connection is PTYConnection ? .close(canReattach: false) : .detach)
     }
 
     /// Hands the state an event, performs the actions it decides on and returns the writes they started.
@@ -233,16 +180,16 @@ package actor ClientActor {
             for action in actions { perform(action, bytes: bytes, input: input) }
             queue.removeFirst()
         }
-        wake()
+        updateView()
+        updateApp()
         defer { started.removeAll() }
         return started
     }
 
-    /// Handles what a connection heard, lets the writes it started go out and tells the app what changed.
+    /// Handles what a connection heard, and returns once the writes it started went out and the app has heard.
     func respond(to event: ClientState.Event, bytes: Data? = nil) async {
-        let writes = handle(event, bytes: bytes)
-        for write in writes { _ = await write.result }
-        await publishMetadata()
+        for write in handle(event, bytes: bytes) { _ = await write.result }
+        await lastReport?.value
     }
 
     private func perform(_ action: ClientState.Action, bytes: Data?, input: Terminal.Input?) {
@@ -267,23 +214,16 @@ package actor ClientActor {
             held.removeAll()
         case .reset(let size):
             terminal.prepareForReplay(at: size, historyLimit: serverHistoryLimit)
-            hasScreen = true
-            pendingBytes = false
-            emit(.ready(resumed: false))
         case .startNewShell(let size):
-            shellRevision &+= 1
             terminal.startNewShell(at: size, historyLimit: serverHistoryLimit)
-            hasScreen = true
-            pendingBytes = false
-            emit(.replaced)
         case .write(let replay):
             guard let bytes else { return }
             if let replay {
                 // The last screen stays visible until the complete replay can replace it.
                 terminal.prepareForReplay(at: replay, historyLimit: serverHistoryLimit)
-                hasScreen = true
+            } else {
+                writes &+= 1
             }
-            pendingBytes = true
             receivedBytes += bytes.count
             let reply = terminal.write(Span(viewing: bytes.bytes))
             var written = terminal.events
@@ -293,12 +233,10 @@ package actor ClientActor {
             appliedTrace?(bytes)
             // The reply reports this moment's focus, so it's queued before a later focus report can overtake it.
             if !reply.isEmpty { start(connection.write(.reply(reply), in: self)) }
-            emit(replay == nil ? .output : .replay)
             if state.command, terminal.showsPrompt { handle(.prompted) }
             readAddressesSoon()
         case .resizeTerminal(let size):
             terminal.resize(to: size)
-            emit(.output)
         case .sendResize(let size):
             start(connection.write(.resize(size), in: self))
         case .sendExit:
@@ -313,21 +251,8 @@ package actor ClientActor {
             }
         case .typeCommand:
             if let command { write(.input(terminal.encode(.text(command)) + terminal.encode(.key(.enter)))) }
-        case .status(let next, let full):
-            switch next {
-            case .resuming: emit(.ready(resumed: true))
-            case .waiting: emit(.reconnecting)
-            case .displaced: emit(.displaced)
-            case .closed:
-                program = nil
-                emit(.closed)
-            case .idle, .connecting, .connected, .closing: break
-            }
-            // Each change of status reaches the app at once, not with the client's next output.
-            var metadata = reported
-            metadata.status = TerminalClient.Status(next, full: full)
-            metadata.program = program
-            report(metadata)
+        case .status(let next, _):
+            if next == .closed { program = nil }
         }
     }
 
@@ -344,27 +269,6 @@ package actor ClientActor {
 
     private func start(_ task: Task<Void, Error>?) {
         if let task { started.append(task) }
-    }
-
-    private func emit(_ change: Change) {
-        guard attached else { return }
-        // A view reads the latest screen, so it needs one of these however many arrived.
-        if change == .output || change == .reconnecting, changes.last == change { return }
-        changes.append(change)
-    }
-
-    func waitForChange() async {
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { waiting.append($0) }
-        } onCancel: {
-            Task { await self.wake() }
-        }
-    }
-
-    private func wake() {
-        let waiting = waiting
-        self.waiting.removeAll()
-        for reader in waiting { reader.resume() }
     }
 
     package func text(inRow row: Int) -> String { terminal.text(inRow: row) }
@@ -397,25 +301,20 @@ package actor ClientActor {
         inputTrace = inputWrites
     }
 
-    /// Tells the app the terminal's title, working directory, progress, grid and local addresses, the running program,
-    /// whether the shell waits at its prompt, the client's status, any text the program copied, whether it rang the
-    /// bell or posted notifications, and which commands started and ended. Once this returns for a closed client, the
-    /// app has heard that it closed.
-    func publishMetadata() async {
-        report(TerminalClient.Metadata(status: TerminalClient.Status(status, full: state.full), title: terminal.title,
-                                       workingDirectory: terminal.workingDirectory, progress: terminal.progress,
-                                       program: program, isAtPrompt: terminal.isAtPrompt,
-                                       size: hasScreen ? terminal.size : nil,
-                                       localAddresses: localAddresses.addresses,
-                                       bracketsPaste: terminal.modes.bracketedPaste), events: unheard)
-        unheard = .init()
-        await lastReport?.value
-    }
-
-    /// Reports reach the app in the order they're made.
-    private func report(_ metadata: TerminalClient.Metadata, events: Terminal.Events = .init()) {
+    /// Tells the app what changed of the terminal's title, working directory, progress, grid and local addresses, the
+    /// running program, whether the shell waits at its prompt and the client's status, with any text the program copied,
+    /// whether it rang the bell or posted notifications, and which commands started and ended. The app hears each report
+    /// in the order they're made, the last once `lastReport` ends.
+    func updateApp() {
+        let metadata = TerminalClient.Metadata(status: TerminalClient.Status(status, full: state.full), title: terminal.title,
+                                               workingDirectory: terminal.workingDirectory, progress: terminal.progress,
+                                               program: program, isAtPrompt: terminal.isAtPrompt,
+                                               size: terminal.replays > 0 ? terminal.size : nil,
+                                               localAddresses: localAddresses.addresses,
+                                               bracketsPaste: terminal.modes.bracketedPaste)
+        let events = unheard
         guard let observer, metadata != reported || !events.isEmpty else { return }
-        reported = metadata
+        (reported, unheard) = (metadata, .init())
         lastReport = Task { @MainActor [lastReport] in
             await lastReport?.value
             observer.apply(metadata, events: events)
@@ -430,11 +329,10 @@ package actor ClientActor {
         }
     }
 
-    private func readAddresses() async {
+    private func readAddresses() {
         addressRead = nil
-        let listed = localAddresses.addresses
         localAddresses.read(terminal)
-        if localAddresses.addresses != listed { await publishMetadata() }
+        updateApp()
     }
 
     /// Keystrokes, terminal replies and resizes reach the connection in the order accepted. Each write checks for itself

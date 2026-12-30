@@ -8,6 +8,9 @@ private struct Gate {
     var outputs: [String] = []
     private var terminal = Terminal(columns: 12, rows: 2)
 
+    /// The gate of a view that shows something already, unless it's `new`.
+    init(new: Bool = false) { if !new { _ = gate.submit(terminal.snapshot(), at: 0) } }
+
     /// Writes `text` after `mode` at `time`. Each DECSET starts a new group, and a repeated one keeps the hold.
     mutating func send(_ text: String, _ mode: String = "", at time: Double) {
         terminal.write(mode + "\(esc)[1;1H\(esc)[K" + text)
@@ -15,12 +18,6 @@ private struct Gate {
     }
 
     mutating func release(at time: Double) { record(gate.release(at: time)) }
-
-    mutating func setActive(_ active: Bool, at time: Double) { record(gate.setActive(active, at: time)) }
-
-    mutating func handOver(at time: Double, endingHold: Bool) {
-        record(gate.handOver(at: time, endingHold: endingHold))
-    }
 
     private mutating func record(_ output: Terminal?) {
         guard let output else { return }
@@ -59,55 +56,15 @@ private let begin = "\(esc)[?2026h", end = "\(esc)[?2026l"
     #expect(g.outputs.count == 2 && g.gate.deadline == 2.25)
 }
 
-@Test func aResetForgetsTheHoldAndItsDeadline() {
-    var g = Gate()
-    g.send("a", begin, at: 0)
-    g.send("b", begin, at: 0.5)
-    g.gate.reset()
-    #expect(g.gate.deadline == nil)
-    g.send("c", begin, at: 0.5)
-    #expect(g.gate.deadline == 1.5)
-    // A wake for the forgotten deadline shows nothing.
-    g.release(at: 1)
-    #expect(g.outputs.isEmpty)
-    g.release(at: 1.5)
-    #expect(g.outputs == ["c"])
-}
-
-@Test func anInactiveGateKeepsTheCompleteAndLatestHeldUpdates() {
-    var g = Gate()
-    g.setActive(false, at: 0)
-    g.send("complete", at: 0)
-    g.send("partial", begin, at: 0)
-    #expect(g.gate.deadline == nil && g.outputs.isEmpty)
-    g.setActive(true, at: 0.3)
-    #expect(g.outputs == ["complete"])
-    #expect(g.gate.deadline == 1)
-    g.setActive(false, at: 0.3)
-    #expect(g.gate.deadline == nil)
-    g.send("latest", at: 1.1)
-    #expect(g.outputs.count == 1)
-    g.setActive(true, at: 1.2)
-    #expect(g.outputs.last == "latest")
-    #expect(g.gate.deadline == nil)
-}
-
-@Test func anInactiveGateHandsOverWhatItKeptAndStaysInactive() {
-    var g = Gate()
-    g.setActive(false, at: 0)
-    g.send("complete", at: 0)
-    g.send("partial", begin, at: 0)
-    g.handOver(at: 0.3, endingHold: false)
-    #expect(g.outputs == ["complete"])
-    g.handOver(at: 0.3, endingHold: false)
-    #expect(g.outputs.count == 1)
-    // A view with nothing to show takes the held update too, which ends its hold.
-    g.handOver(at: 0.3, endingHold: true)
-    #expect(g.outputs.last == "partial")
-    g.send("later", at: 0.4)
-    #expect(g.outputs.count == 2 && g.gate.deadline == nil)
-    g.setActive(true, at: 0.5)
-    #expect(g.outputs.last == "later")
+/// A view shows nothing until its first output, so that shows even mid-update, and the update's rest still waits.
+@Test func theFirstOutputShowsAtOnce() {
+    var g = Gate(new: true)
+    g.send("half", begin, at: 0)
+    #expect(g.outputs == ["half"])
+    g.send("more", at: 0.5)
+    #expect(g.outputs == ["half"] && g.gate.deadline == 1)
+    g.send("complete", end, at: 0.6)
+    #expect(g.outputs == ["half", "complete"])
 }
 
 @Test func anUpdatePastTheDeadlineShowsBeforeItsWake() {

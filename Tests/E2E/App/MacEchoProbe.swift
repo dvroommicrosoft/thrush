@@ -53,7 +53,7 @@ final class MacEchoProbe {
     }
 
     private func observe() {
-        host.onReady = { [weak self] _ in self?.ready = true }
+        host.onReady = { [weak self] in self?.ready = true }
         host.onOutput = { [weak self] in
             guard let self, var key = pending, key.arrived == nil, shows(key.typed) else { return }
             key.arrived = CACurrentMediaTime()

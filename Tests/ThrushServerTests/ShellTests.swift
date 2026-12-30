@@ -17,17 +17,20 @@ func aLongOutputArrivesInOrderAndEndsOnTheSameScreenReplayed(count: Int) async t
     try await ServerProcess.run { server in
         // An app's own path and query, with an item that has no value and one that repeats.
         let url = try #require(URL(string: server.addresses[0] + "apps/terminal?debug&tag=a&tag=b")), id = UUID().uuidString
-        let log = numbered(count), frame = Mutex(Data())
-        let live = await ClientActor(url: url, id: id)
+        let log = numbered(count), live = await ClientActor(url: url, id: id)
         try await live.open()
-        await live.trace(applied: { bytes in frame.withLock { $0 = bytes } })
+        // Every byte the shell printed, without the replays that catch the client up.
+        let read = Mutex((output: Data(), replays: UInt64(1)))
+        await live.trace(applied: { [live] bytes in
+            let replays = live.assumeIsolated { $0.terminal.replays }
+            read.withLock {
+                if $0.replays == replays { $0.output += bytes }
+                $0.replays = replays
+            }
+        })
         try await live.type("stty -echo; \(log.command); printf '\\033[HEND\\033[K'; read ack; exec printf '\\033[2HFINAL\\033[K'\r")
-        var output = Data()
-        while await live.snapshot().lines[0] != "END" {
-            let change = try await live.nextChange()
-            try #require(change == .output || change == .replay)
-            if change == .output { output += frame.withLock { $0 } }
-        }
+        try await live.read { $0.lines[0] == "END" }
+        let output = read.withLock { $0.output }
         let numbers = String(decoding: output, as: UTF8.self).matches(of: /THRUSH (\d{6}) \.{48}\r\n/).compactMap { Int($0.1) }
         #expect(zip(numbers, numbers.dropFirst()).allSatisfy(<))
         let isWhole = output.range(of: Data(log.lines.joined(separator: "\r\n").utf8)) != nil
@@ -37,31 +40,41 @@ func aLongOutputArrivesInOrderAndEndsOnTheSameScreenReplayed(count: Int) async t
 
         await live.detach()
         let fresh = await ClientActor(url: url, id: id)
-        try await fresh.open(resumed: true)
+        try await fresh.open()
         #expect(await fresh.snapshot().lines == screen)
         try await fresh.type("ack\r")
-        while try await fresh.nextChange() == .output {}
-        #expect(await fresh.status == .closed)
+        try await waitFor("The client must hear its shell end.") { await fresh.status == .closed }
         #expect(await fresh.snapshot().lines[1] == "FINAL")
     }
 }
 
-/// A client that reads nothing while its shell prints 8 MiB and exits still gets the last screen before it closes, and
-/// its ID then starts a new shell.
-@Test func aClientThatStopsReadingGetsTheLastScreenBeforeItCloses() async throws {
+/// A socket that reads nothing while its shell prints 8 MiB and exits still gets the last screen before the exit, and its
+/// ID then starts a new shell.
+@Test func aSocketThatStopsReadingGetsTheLastScreenBeforeTheExit() async throws {
     try await ServerProcess.run { server in
-        let id = UUID().uuidString, client = await ClientActor(url: server.url(), id: id), log = numbered(131_072)
-        try await client.open()
-        try await client.type("stty -echo; echo $$ > pid; \(log.command); exec printf '\\033[HEND\\033[K'\r")
+        let id = UUID().uuidString, log = numbered(131_072), size = Terminal.Size(columns: 80, rows: 24)
+        let socket = URLSession.shared.webSocketTask(with: TerminalClient.socketURL(server.url(), id: id, size: size)!)
+        socket.maximumMessageSize = 64 << 20
+        socket.resume()
+        try await socket.send(.data(Data("stty -echo; echo $$ > pid; \(log.command); exec printf '\\033[HEND\\033[K'\r".utf8)))
         let shell = try await number(in: server.work.appending(path: "pid"))
         try await waitFor("The shell must end.") { kill(shell, 0) != 0 }
         try await Task.sleep(for: .seconds(1))
-        var changes: [ClientActor.Change] = []
-        while changes.last != .closed { changes.append(try await client.nextChange()) }
-        #expect(changes.suffix(2) == [.replay, .closed])
-        #expect(await client.snapshot().lines == ["END"] + log.lines.suffix(22) + [""])
+        var controls: [String] = [], last = Data()
+        while let message = try? await socket.receive() {
+            switch message {
+            case .data(let bytes): last = bytes
+            case .string(let control): controls.append(control)
+            @unknown default: break
+            }
+        }
+        #expect(controls.last == #"{"type":"exit"}"# && controls.dropLast().last?.contains(#""type":"program""#) == true)
+        var screen = Terminal(size: size)
+        _ = screen.write(last)
+        #expect(screen.lines == ["END"] + log.lines.suffix(22) + [""])
         let next = await server.client(id: id)
         try await next.actor.open()
+        #expect(await next.actor.snapshot().history.isEmpty)
         await next.close()
     }
 }
@@ -71,24 +84,17 @@ func aLongOutputArrivesInOrderAndEndsOnTheSameScreenReplayed(count: Int) async t
     try await ServerProcess.run { server in
         let id = UUID().uuidString, url = server.url()
         let first = await ClientActor(url: url, id: id), second = await ClientActor(url: url, id: id)
-        // Reads past the output still on its way, and returns the change after it.
-        func next(after client: ClientActor) async throws -> ClientActor.Change {
-            var change = try await client.nextChange()
-            while change == .output { change = try await client.nextChange() }
-            return change
-        }
         try await first.open()
         try await first.type("echo one-$((6*7))\r")
         try await first.read(until: "one-42")
-        try await second.open(resumed: true)
+        try await second.open()
         #expect(await second.snapshot().lines.contains("one-42"))
-        #expect(try await next(after: first) == .displaced)
-        #expect(await !first.attach())
+        try await waitFor("The first must hear that the second took its shell.") { await first.status == .displaced }
+        await first.attach()
+        #expect(await first.status == .displaced)
 
-        try #require(await first.attach(reclaim: true))
-        #expect(try await first.nextChange() == .ready(resumed: true))
-        #expect(try await first.nextChange() == .replay)
-        #expect(try await next(after: second) == .displaced)
+        await first.attach(reclaim: true)
+        try await waitFor("The second must hear that the first took it back.") { await second.status == .displaced }
         try await first.type("echo two-$((6*7))\r")
         try await first.read(until: "two-42")
         await first.closeShell()
@@ -105,8 +111,8 @@ private func number(in file: URL) async throws -> pid_t {
     return number!
 }
 
-/// The screen takes each grid where the server answers, so it equals a fresh client's replay even when the program's last
-/// frame for the old grid went unread. The program ignores SIGWINCH and paints when asked, as many simple ones do.
+/// The screen takes each grid where the server answers, so through a run of them it equals a fresh client's replay. The
+/// program ignores SIGWINCH and paints when asked, as many simple ones do.
 @Test func aResizedScreenEqualsAFreshReplay() async throws {
     let painter = """
         paint() {
@@ -139,16 +145,15 @@ private func number(in file: URL) async throws -> pid_t {
         for (step, grids) in steps.enumerated() {
             let painted = await live.terminal.size, last = grids.last!
             try await live.type("\(painted.rows) \(painted.columns)\r")
-            // Let the server read the frame at the old grid while this client leaves it unread.
+            // The program paints at the grid it has before it hears the next.
             try await Task.sleep(for: .milliseconds(300))
             for grid in grids { try await live.sendResize(to: grid) }
-            #expect(await live.terminal.size == painted)
             let frame = " of \(painted.columns)x\(painted.rows), frame \(step + 1)"
             let screen = try await live.read { terminal in terminal.size == last && terminal.lines.contains { $0.hasSuffix(frame) } }
             await live.detach()
             live = await ClientActor(url: server.url(), id: id)
             try await live.sendResize(to: last)
-            try await live.open(resumed: true)
+            try await live.open()
             #expect(await live.snapshot().lines == screen.lines)
         }
         await live.closeShell()
@@ -172,20 +177,20 @@ private func number(in file: URL) async throws -> pid_t {
     }
 }
 
-/// A server that has every shell it allows turns a new client away, which says so and connects once a shell closes.
+/// A server keeps every shell it allows open at once. It turns the next client away, which says so and connects once a
+/// shell closes.
 @Test func aFullServerTakesAClientOnceAShellCloses() async throws {
-    try await ServerProcess.run("--limit", "1") { server in
-        let first = await server.client(), second = await server.client()
-        try await first.actor.open()
-        await second.actor.attach()
-        #expect(try await second.actor.nextChange() == .reconnecting)
-        try await waitFor("The client must hear that the server is full.") { await second.status == .full }
-        await first.close()
-        var change = try await second.actor.nextChange()
-        while change == .reconnecting { change = try await second.actor.nextChange() }
-        #expect(change == .ready(resumed: false))
-        #expect(await second.actor.status == .connected)
-        await second.close()
+    try await ServerProcess.run("--limit", "40") { server in
+        var clients: [TerminalClient] = []
+        for _ in 1...40 {
+            clients.append(await server.client())
+            try await clients.last!.actor.open()
+        }
+        let next = await server.client()
+        await next.actor.attach()
+        try await waitFor("The client must hear that the server is full.") { await next.status == .full }
+        await clients[0].close()
+        try await waitFor("The client must connect once there's room.") { await next.status == .connected }
     }
 }
 
@@ -231,8 +236,6 @@ func aShellClosesItsClientHoweverItEnds(command: String) async throws {
         let client = await server.client()
         try await client.actor.open()
         try await client.actor.type(command + "\r")
-        while try await client.actor.nextChange() == .output {}
-        #expect(await client.actor.status == .closed)
         try await waitFor("The app must hear that the client closed.") { await client.status == .closed }
     }
 }

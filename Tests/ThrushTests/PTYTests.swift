@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 import Testing
-import Thrush
+@testable import Thrush
 import ThrushFixtures
 
 nonisolated enum FailingPTYOperation: CaseIterable, Sendable { case read, write, resize }
@@ -85,13 +85,8 @@ private actor RecordingPTY: PTY {
         return pty
     })
     try await client.actor.sendResize(to: size)
-    #expect(await client.actor.attach())
-    #expect(try await client.actor.nextChange() == .ready(resumed: false))
-    // Presentation may coalesce output while the client reads from the PTY.
-    var change: ClientActor.Change
-    repeat { change = try await client.actor.nextChange() } while change == .output
-
-    #expect(change == .closed && client.status == .closed)
+    await client.actor.attach()
+    try await waitFor("the client closes") { client.status == .closed }
     #expect(opened.withLock { $0 } == [size])
     #expect(await client.actor.receivedBytes == chunks.reduce(0) { $0 + $1.count })
     #expect(await pty.replies == fixture.events.filter { !$0.reply.isEmpty }.map { Data($0.reply) })
@@ -104,9 +99,7 @@ private actor RecordingPTY: PTY {
     let client = TerminalClient(pty: { _ in await open.open() })
     let actor = client.actor
     try await actor.sendResize(to: .init(columns: 20, rows: 4))
-    let opening = Task {
-        if await actor.attach() { _ = try? await actor.nextChange() }
-    }
+    await actor.attach()
     try await waitFor("the PTY starts to open") { await open.started }
 
     let closed = Mutex(false)
@@ -122,10 +115,9 @@ private actor RecordingPTY: PTY {
     #expect(client.status == .closed)
     await open.finish(with: pty)
     try await waitFor("the late PTY closes") { await pty.closes > 0 }
-    await opening.value
+    await actor.attach(reclaim: true)
     #expect(await pty.closes == 1)
     #expect(await actor.status == .closed)
-    #expect(await actor.attach(reclaim: true) == false)
 }
 
 @Test func releasingClientClosesItsPendingRead() async throws {
@@ -134,8 +126,8 @@ private actor RecordingPTY: PTY {
     weak let observedClient = client
     let actor = try #require(client?.actor)
     try await actor.sendResize(to: .init(columns: 20, rows: 4))
-    try #require(await actor.attach())
-    try #require(try await actor.nextChange() == .ready(resumed: false))
+    await actor.attach()
+    try await actor.reaches(.connected)
     try await waitFor("the client reads") { await pty.reading }
     client = nil
     #expect(observedClient == nil)
@@ -149,12 +141,12 @@ func failedPTYOperationKeepsFinalOutput(_ operation: FailingPTYOperation) async 
     let client = TerminalClient(pty: { _ in first })
     let actor = client.actor
     try await actor.sendResize(to: .init(columns: 20, rows: 4))
-    try #require(await actor.attach())
-    try #require(try await actor.nextChange() == .ready(resumed: false))
+    await actor.attach()
+    try await actor.reaches(.connected)
     // Full-screen programs cannot redraw an alternate screen after the PTY fails.
     let finalOutput = "\(esc)[?1049hlast output"
     await first.emit(finalOutput)
-    try #require(try await actor.nextChange() == .output)
+    try await waitFor("the client reads the output") { await actor.receivedBytes == finalOutput.utf8.count }
     if operation == .read {
         await first.interrupt()
     } else {
@@ -164,7 +156,7 @@ func failedPTYOperationKeepsFinalOutput(_ operation: FailingPTYOperation) async 
             else { try await actor.sendResize(to: .init(columns: 6, rows: 4)) }
         }
     }
-    try #require(try await actor.nextChange() == .closed)
+    try await actor.reaches(.closed)
     #expect(await actor.text(inRow: 0) == "last output")
     #expect(await first.writes == (operation == .write ? [Data("uncertain".utf8)] : []))
     #expect(await first.closes == 1)

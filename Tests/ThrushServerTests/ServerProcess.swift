@@ -69,29 +69,28 @@ extension ClientActor {
         await self.init(size: nil) { URLSession.shared.webSocketTask(with: TerminalClient.socketURL(url, id: id, size: $0)!) }
     }
 
-    /// Attaches, and hears that the server started a shell, or that it `resumed` one and what its screen shows.
-    func open(resumed: Bool = false, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+    /// Attaches a new client, and returns once the server started a shell or replayed the one it kept.
+    func open(sourceLocation: SourceLocation = #_sourceLocation) async throws {
         attach()
-        #expect(try await nextChange() == .ready(resumed: resumed), sourceLocation: sourceLocation)
-        if resumed { #expect(try await nextChange() == .replay, sourceLocation: sourceLocation) }
+        try await read(until: { $0.replays > 0 }, sourceLocation: sourceLocation)
     }
 
     func type(_ text: String) async throws { try await send(.text(text)) }
 
-    /// Reads the shell's output until `done`, and returns the screen then. It gives up once the wait is a hang.
+    /// Waits for the shell's output until `done`, and returns the screen then.
     @discardableResult
     func read(until done: @Sendable (Terminal) async throws -> Bool,
               sourceLocation: SourceLocation = #_sourceLocation) async throws -> Terminal {
-        let limit = Task { try await Task.sleep(for: hang); detach() }
-        defer { limit.cancel() }
+        let deadline = ContinuousClock.now + hang
         while !(try await done(terminal)) {
-            let change = try? await nextChange()
-            try #require(change == .output, "The screen shows \(terminal.lines)", sourceLocation: sourceLocation)
+            try #require(status != .closed && ContinuousClock.now < deadline, "The screen shows \(terminal.lines)",
+                         sourceLocation: sourceLocation)
+            try await Task.sleep(for: .milliseconds(10))
         }
         return terminal
     }
 
-    /// Reads the shell's output until a row reads `line`.
+    /// Waits for the shell's output until a row reads `line`.
     @discardableResult
     func read(until line: String, sourceLocation: SourceLocation = #_sourceLocation) async throws -> Terminal {
         try await read(until: { $0.lines.contains(line) }, sourceLocation: sourceLocation)

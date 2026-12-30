@@ -44,25 +44,25 @@ private final class ChangeCount {
     // The program stays until the server says otherwise after the replay.
     #expect(client.title == "Shell title" && titleChanges.count == 1 && client.program == "vim")
     #expect(await client.actor.text(inRow: 0) == "ordinary outputmore output")
-    try await peer.send("\(esc)]2;Shell title\u{7}restored output", to: client.actor, as: .replay)
+    try await peer.send("\(esc)]2;Shell title\u{7}restored output", to: client.actor)
     #expect(await client.actor.text(inRow: 0) == "restored output")
     #expect(titleChanges.count == 1 && client.workingDirectory == nil && client.progress == nil)
 
     // An empty replay supersedes the retained title, even without a title sequence.
     try await peer.reattach(client.actor)
-    try await peer.send("", to: client.actor, as: .replay)
+    try await peer.send("", to: client.actor)
     #expect(client.title.isEmpty && titleChanges.count == 2)
 
     // A new shell in the old one's place runs no program yet, and a closed client runs none.
     await client.actor.detach()
     peer.resumeNextAttachment = false
-    try #require(await client.actor.attach())
-    #expect(try await client.actor.nextChange() == .replaced && client.program == nil)
+    try await peer.attach(client.actor)
+    #expect(await client.actor.snapshot().newShells == 1 && client.program == nil)
     try peer.send(control: #"{"type":"program","name":"sleep"}"#)
     try await peer.send("\(esc)]2;Finished\u{7}", to: client.actor)
     #expect(client.program == "sleep")
     try peer.send(control: #"{"type":"exit"}"#)
-    #expect(try await client.actor.nextChange() == .closed)
+    try await client.actor.reaches(.closed)
     #expect(client.title == "Finished" && client.status == .closed)
     #expect(client.program == nil)
 }
@@ -151,7 +151,7 @@ func aClientTypesItsCommandOnceItsShellReadsTheFirstLine(prompt: [String]) async
 
     // The replay restores both commands without the app hearing either again, and the running one still ends.
     try await peer.reattach(client.actor)
-    try await peer.send(make, to: client.actor, as: .replay)
+    try await peer.send(make, to: client.actor)
     #expect(heard == ["start", "end 2", "start"])
     // A command ends under the title it ran with, though the shell's next one comes in the same read.
     try await peer.send("\(esc)]2;build\u{7}", to: client.actor)
@@ -171,18 +171,21 @@ func aClientTypesItsCommandOnceItsShellReadsTheFirstLine(prompt: [String]) async
     try await peer.attach(client.actor)
     #expect(client.size == first)
 
+    // What the program wrote for the old grid comes before the answer, and takes the old grid's row whole.
     try await client.actor.sendResize(to: next)
+    let line = String(repeating: "x", count: first.columns)
+    try await peer.send(line, to: client.actor)
     #expect(client.size == first)
+    #expect(await client.actor.text(inRow: 0) == line)
     try peer.send(control: #"{"type":"resize","cols":30,"rows":8}"#)
-    #expect(try await client.actor.nextChange() == .output)
-    #expect(client.size == next)
+    try await waitFor("The answer must land.") { client.size == next }
     await client.close()
 
     // An app's PTY answers as its resize returns.
     let app = TerminalClient(pty: { _ in ControlledPTY() })
     try await app.actor.sendResize(to: first)
-    try #require(await app.actor.attach())
-    #expect(try await app.actor.nextChange() == .ready(resumed: false))
+    await app.actor.attach()
+    try await app.actor.reaches(.connected)
     try await app.actor.sendResize(to: next)
     #expect(app.size == next)
     await app.close()
@@ -195,59 +198,28 @@ func aClientTypesItsCommandOnceItsShellReadsTheFirstLine(prompt: [String]) async
     let rows = String(repeating: "row\r\n", count: 1_500)
     peer.history = 2_000
     let client = await ClientActor(size: .init(columns: 10, rows: 2), makeSocket: peer.socket)
-    #expect(try await client.nextChange() == .ready(resumed: false))
+    try await client.reaches(.connected)
     try await peer.send(rows, to: client)
     #expect(await client.snapshot().history.count == 1_499)
 
     peer.history = 5
     try await peer.reattach(client)
-    try await peer.send(rows, to: client, as: .replay)
+    try await peer.send(rows, to: client)
     #expect(await client.snapshot().history.count == 5)
 }
 
-@Test func releasingClientInterruptsQuietWebSocketReadAndPreservesTheShell() async throws {
+/// An app that lets go of a client lets go of its socket and its screen, even while the client reads a quiet shell, and
+/// the server keeps the shell.
+@Test func releasingAClientClosesItsSocketAndKeepsTheShell() async throws {
     let peer = try await ShellTestPeer()
     defer { peer.stop() }
     var client: TerminalClient? = peer.client()
-    weak let released = client
-    let actor = try #require(client?.actor)
-    try #require(await actor.attach())
-
-    try await actor.readUpdates(into: OutputMailbox(), notify: {}) { update in
-        if update.change == .ready(resumed: false) { return false }
-        Issue.record("Expected a fresh shell")
-        return false
-    }
-
-    // The second read proves the first one reached the quiet socket before the app releases it.
-    var pendingRead = false
-    var interrupted = false
-    let readers = (0..<2).map { _ in
-        Task {
-            do {
-                try await actor.readUpdates(into: OutputMailbox(), notify: {
-                    Issue.record("The quiet socket delivered output.")
-                }) { _ in
-                    Issue.record("The quiet socket delivered an unexpected update.")
-                    return false
-                }
-            } catch ClientActor.ConnectionError.concurrentRead {
-                pendingRead = true
-            } catch is CancellationError {
-                interrupted = true
-            } catch {
-                Issue.record(error)
-            }
-        }
-    }
-    defer { for reader in readers { reader.cancel() } }
-    try await waitFor("One reader must be waiting on the quiet socket.") { pendingRead }
+    weak let released = client, actor = client?.actor
+    try await peer.attach(try #require(client?.actor))
     client = nil
     #expect(released == nil)
-    try await waitFor("The read must return and the peer must see a disconnect.") { interrupted && peer.closes == 1 }
-    #expect(peer.opens == 1)
-    #expect(peer.receivedText.isEmpty)
-    #expect(await actor.status == .idle)
+    try await waitFor("The peer must see a disconnect.") { peer.closes == 1 && actor == nil }
+    #expect(peer.opens == 1 && peer.receivedText.isEmpty)
 }
 
 /// The client takes text a program copies as the terminal applies it, so a view's copy can't keep megabytes of it.
@@ -256,7 +228,7 @@ func aClientTypesItsCommandOnceItsShellReadsTheFirstLine(prompt: [String]) async
     defer { peer.stop() }
     // With no app to hear of it, the copy never reaches the pasteboard.
     let actor = await ClientActor(size: .init(columns: 8, rows: 2), makeSocket: peer.socket)
-    #expect(try await actor.nextChange() == .ready(resumed: false))
+    try await actor.reaches(.connected)
     try await peer.send("\(esc)]52;c;aGk=\u{7}", to: actor)
     #expect(await actor.snapshot().events.copiedText == nil)
 }
@@ -342,7 +314,7 @@ func aClientTypesItsCommandOnceItsShellReadsTheFirstLine(prompt: [String]) async
     }
     func resume(replaying replay: String) async throws {
         try await peer.reattach(client.actor)
-        try await peer.send(replay, to: client.actor, as: .replay)
+        try await peer.send(replay, to: client.actor)
     }
     let light = TerminalTheme.light
 
@@ -356,69 +328,31 @@ func aClientTypesItsCommandOnceItsShellReadsTheFirstLine(prompt: [String]) async
     try await expectWrites(["\(esc)[?997;2n", "1"], through: "2")
 }
 
-/// A view SwiftUI removes after another view attached the client, as when a tab moves to another window, names the
-/// lifetime it began, so whichever of the two shows and hides first, the client stays attached and keeps reading for
-/// the view that has it now.
-@Test func aDetachNamingAnEarlierViewsLifetimeLeavesTheClientAttached() async throws {
+/// A view SwiftUI removes after another view took the client, as when a tab moves to another window, changes nothing,
+/// whichever of the two shows and hides first. The client stays attached and the view that has it hears the shell.
+@Test func onlyTheViewThatHasTheClientCounts() async throws {
     let peer = try await ShellTestPeer()
     defer { peer.stop() }
-    let client = peer.client()
-    let actor = client.actor, theme = TerminalTheme.light
-    func shows(_ lifetime: UInt64) async -> Bool {
-        await actor.attach(lifetime: lifetime, reclaim: false, palette: theme.palette, cursor: theme.cursor,
-                         cellPixels: nil) != nil
+    let client = peer.client(), actor = client.actor, theme = TerminalTheme.light
+    defer { withExtendedLifetime(client) {} }
+    func attach(_ view: OutputMailbox) async {
+        await actor.attach(view, palette: theme.palette, cursor: theme.cursor, cellPixels: nil)
     }
-    let removed = actor.beginViewLifetime()
-    #expect(await shows(removed))
-    #expect(try await actor.nextChange() == .ready(resumed: false))
-    let current = actor.beginViewLifetime()
+    let removed = OutputMailbox {}, current = OutputMailbox {}
+    await attach(removed)
+    try await actor.reaches(.connected)
+    removed.retire()
 
-    await actor.detach(lifetime: removed)
-    #expect(await !shows(removed))
-    #expect(await shows(current))
+    await actor.detach(removed)
+    await attach(current)
+    await attach(removed)
     try await peer.send("still reading", to: actor)
-    #expect(await actor.status == .connected)
+    #expect(current.newest?.terminal.text(inRow: 0) == "still reading")
+    #expect(removed.newest?.terminal.text(inRow: 0) == "")
 
-    await actor.detach(lifetime: current)
+    await actor.detach(current)
     try await waitFor("The current view's hide must detach.") { await actor.status == .idle && peer.closes == 1 }
     #expect(peer.opens == 1)
-}
-
-/// A view that shows the client while the view it replaces still waits on the shell hears the shell's next output,
-/// and the replaced view's read ends.
-@Test func anAttachWhileAnotherViewReadsTakesTheShellsNextOutput() async throws {
-    let peer = try await ShellTestPeer()
-    defer { peer.stop() }
-    let client = peer.client()
-    defer { await client.close() }
-    let theme = TerminalTheme.light
-    _ = await client.actor.attach(lifetime: client.actor.beginViewLifetime(), reclaim: false,
-                                palette: theme.palette, cursor: theme.cursor, cellPixels: nil)
-    #expect(try await client.actor.nextChange() == .ready(resumed: false))
-
-    // The second read proves the first one is waiting on the shell.
-    var waiting = false
-    var ended = false
-    let removed = (0..<2).map { _ in
-        Task {
-            do { _ = try await client.actor.nextChange() } catch ClientActor.ConnectionError.concurrentRead {
-                waiting = true
-            } catch is CancellationError {
-                ended = true
-            }
-        }
-    }
-    defer { for reader in removed { reader.cancel() } }
-    try await waitFor("The first view must be waiting on the shell.") { waiting }
-
-    _ = await client.actor.attach(lifetime: client.actor.beginViewLifetime(), reclaim: false,
-                                palette: theme.palette, cursor: theme.cursor, cellPixels: nil)
-    var changes: [ClientActor.Change] = []
-    let current = Task { changes.append(try await client.actor.nextChange()) }
-    defer { current.cancel() }
-    try peer.send("after the second show")
-    try await waitFor("The second view must read the output.") { changes == [.output] && ended }
-    #expect(await client.actor.text(inRow: 0).hasPrefix("after the second show"))
 }
 
 /// Closing returns once the server has heard the exit and closed the socket, so an app that quits right after closing
@@ -429,14 +363,13 @@ func aClientTypesItsCommandOnceItsShellReadsTheFirstLine(prompt: [String]) async
     peer.exitDelay = .milliseconds(300)
     let client = peer.client(), actor = client.actor
     try await peer.attach(actor)
-    let read = Task.immediate { try await actor.nextChange() }
 
     await client.close()
     #expect(peer.endedShells == 1 && client.status == .closed)
-    #expect(try await read.value == .closed)
     // Showing it again, or typing in it, starts nothing.
-    #expect(await !actor.attach())
-    #expect(await !actor.attach(reclaim: true))
+    await actor.attach()
+    await actor.attach(reclaim: true)
+    #expect(await actor.status == .closed && peer.opens == 1)
     await #expect(throws: (any Error).self) { try await actor.send(.text("late")) }
 }
 

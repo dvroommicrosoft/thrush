@@ -36,13 +36,9 @@ private func expectSameShell(as client: TerminalClient, in server: ServerProcess
     try await client.actor.open()
     let before = try await reported(1)
     #expect(before[0].hasSuffix(" \(server.process.processIdentifier)"))
+    let replays = await client.actor.snapshot().replays
     await restart()
-    // The prompt can follow the report.
-    var change = try await client.actor.nextChange()
-    while change == .output { change = try await client.actor.nextChange() }
-    while change == .reconnecting { change = try await client.actor.nextChange() }
-    #expect(change == .ready(resumed: true))
-    #expect(try await client.actor.nextChange() == .replay)
+    try await waitFor("The client must resume its shell.") { await client.actor.snapshot().replays == replays + 1 }
     #expect(try await reported(2) == before + before)
     await client.close()
 }

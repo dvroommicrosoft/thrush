@@ -26,8 +26,9 @@ import UIKit
     #expect(view.viewport.terminal?.modes.cursorVisible == true)
     #expect(!view.viewport.reportsPointer)
 
+    shell = Terminal(resuming: shell)
     shell.write("\(esc)[?25l")
-    view.replaceDisplayedTerminal(shell.snapshot())
+    view.display(shell.snapshot())
     view.inputAvailability = .live
     #expect(view.viewport.terminal?.modes.cursorVisible == false)
     #expect(view.viewport.reportsPointer)
@@ -40,7 +41,8 @@ import UIKit
     let grid = Terminal.Size(columns: 28, rows: 4)
     var before = Terminal(size: grid)
     before.write("old prompt$ ")
-    var restored = Terminal(size: grid)
+    var restored = before
+    restored.prepareForReplay(at: grid)
     restored.write("replayed line\r\nnew$ ")
     view.display(before)
     var writes: [[UInt8]] = []
@@ -55,7 +57,7 @@ import UIKit
     let unspecified = NSRange(location: NSNotFound, length: 0)
     input.setMarkedText("つば", selectedRange: marked, replacementRange: unspecified)
     #expect(nativeWindow.firstResponder === input)
-    view.replaceDisplayedTerminal(restored.snapshot())
+    view.display(restored.snapshot())
     #expect(nativeWindow.firstResponder === input)
     #expect(input.markedRange() == NSRange(location: 0, length: 2))
     #expect(input.selectedRange() == marked)
@@ -72,7 +74,7 @@ import UIKit
     let marked = NSRange(location: 1, length: 1)
     input.setMarkedText("つば", selectedRange: marked)
     #expect(input.isFirstResponder)
-    view.replaceDisplayedTerminal(restored.snapshot())
+    view.display(restored.snapshot())
     #expect(input.isFirstResponder)
     let markedRange = try #require(input.markedTextRange)
     #expect(input.text(in: markedRange) == "つば")
