@@ -9,15 +9,12 @@ extension Terminal {
         return first...last
     }
 
-    /// The columns row `index` gives its logical line. A row that wraps on runs to the edge, unless a wide
-    /// character that couldn't fit in the last column left that cell unused. Out of line, so its callers share one
-    /// copy of its row lookups.
+    /// The columns row `index` gives its logical line, as ``Row/textEnd(before:)`` finds them. Out of line, so its
+    /// callers share one copy of its row lookups.
     @inline(never)
     func textEnd(in index: Int) -> Int {
-        let line = row(atAbsoluteIndex: index)
-        guard index + 1 < rowCount, row(atAbsoluteIndex: index + 1).isWrapped else { return line.trimmedLength }
-        if line.trimmedLength < size.columns && row(atAbsoluteIndex: index + 1)[0].width == 2 { return size.columns - 1 }
-        return size.columns
+        let next = index + 1 < rowCount ? row(atAbsoluteIndex: index + 1) : nil
+        return row(atAbsoluteIndex: index).textEnd(before: next?.isWrapped == true ? next?.stored(at: 0) : nil)
     }
 
     /// The UTF-8 text of the logical line in `rows`. Cells a row leaves unwritten before it wraps read as spaces.

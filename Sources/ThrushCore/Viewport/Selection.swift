@@ -42,10 +42,8 @@ package struct Selection: Equatable, Sendable {
         let width = terminal.size.columns
         guard let selected = columns(in: row, width: width) else { return nil }
         let cells = terminal.row(atAbsoluteIndex: row)
-        let lower = selected.lowerBound > 0 && cells.stored(at: selected.lowerBound - 1).width == 2
-            ? selected.lowerBound - 1 : selected.lowerBound
         let upper = cells.stored(at: selected.upperBound - 1).width == 2 ? min(width, selected.upperBound + 1) : selected.upperBound
-        return lower..<upper
+        return cells.start(of: selected.lowerBound)..<upper
     }
 }
 

@@ -37,23 +37,9 @@ extension Viewport {
             /// Whether it's the alternate buffer's. A renderer draws the texture of the picture an image replaces
             /// until the new one decodes only when both are the same buffer's, since the other buffer's image with
             /// its id is a different picture.
-            package let alternate: Bool
+            package var alternate = false
             /// Its PNG, when the frame before didn't list its id with this version and texture size.
             package let png: [UInt8]?
-
-            package init(id: UInt32, version: UInt64, x: Int, y: Int, width: Int, height: Int, textureWidth: Int,
-                         textureHeight: Int, alternate: Bool = false, png: [UInt8]?) {
-                self.id = id
-                self.version = version
-                self.x = x
-                self.y = y
-                self.width = width
-                self.height = height
-                self.textureWidth = textureWidth
-                self.textureHeight = textureHeight
-                self.alternate = alternate
-                self.png = png
-            }
         }
 
         /// The rows that draw anything, top to bottom.
@@ -73,8 +59,6 @@ extension Viewport {
         package var glyphs: Range<UInt32>
         /// The pixel rows the frame shows, which keeps the padding the same at every scroll position.
         package var clip: Range<Int>
-        /// Whether any row shows blinking ink.
-        package var blinks = false
         /// The opacity blinking ink takes, from 1 while it shows to 0 while it's hidden.
         package var blinkOpacity: Float = 1
         /// How many rows this frame built rather than took from earlier ones.

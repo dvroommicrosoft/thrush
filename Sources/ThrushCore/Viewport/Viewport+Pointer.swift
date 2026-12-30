@@ -78,7 +78,7 @@ extension Viewport {
     package func edge(at point: (x: Double, y: Double)) -> Cell? {
         guard let metrics, let box, var edge = cell(at: point) else { return nil }
         let cells = box.terminal.row(atAbsoluteIndex: edge.row)
-        if edge.column > 0, cells.stored(at: edge.column - 1).width == 2 { edge.column -= 1 }
+        edge.column = cells.start(of: edge.column)
         let after = edge.column + max(1, cells.stored(at: edge.column).width)
         if point.x >= Double(metrics.x(edge.column) + metrics.x(after)) / 2 { edge.column = after }
         if edge.column > cells.trimmedLength { edge.column = min(edge.column, box.terminal.textEnd(in: edge.row)) }

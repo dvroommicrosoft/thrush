@@ -91,8 +91,7 @@ extension Terminal {
             case .restoreForegroundColor: foreground = nil
             case .restoreBackgroundColor: background = nil
             case .restoreCursorColor: self.cursor = nil
-            case .setIconAndWindowTitle, .setWindowTitle, .workingDirectory, .pointerShape, .hyperlink, .notification,
-                 .pasteboard, .commandMark, .extensionCommand: break
+            default: break
             }
         }
 
@@ -146,7 +145,7 @@ extension Terminal.RGB {
             guard (1...4).contains(width), count == 1 + 3 * width else { return nil }
             channels = (specification[(start + 1)..<green], specification[green..<blue], specification[blue...])
         } else {
-            guard count > 4, zip(specification, "rgb:".utf8).allSatisfy({ Self.lowercased($0) == $1 }),
+            guard count > 4, zip(specification, "rgb:".utf8).allSatisfy({ $0 | 0x20 == $1 }),
                   let first = specification[(start + 4)...].firstIndex(of: UInt8(ascii: "/")),
                   let second = specification[(first + 1)...].firstIndex(of: UInt8(ascii: "/")) else { return nil }
             channels = (specification[(start + 4)..<first], specification[(first + 1)..<second],
@@ -159,16 +158,11 @@ extension Terminal.RGB {
         self.init(red: red, green: green, blue: blue)
     }
 
-    private static func lowercased(_ byte: UInt8) -> UInt8 { (0x41...0x5a).contains(byte) ? byte | 0x20 : byte }
-
     private static func channel(_ digits: Field, isHash: Bool) -> UInt8? {
         var value = 0
         for byte in digits {
-            switch lowercased(byte) {
-            case let digit where (0x30...0x39).contains(digit): value = value << 4 | Int(digit - 0x30)
-            case let digit where (0x61...0x66).contains(digit): value = value << 4 | Int(digit - 0x57)
-            default: return nil
-            }
+            guard let digit = hexValue(byte) else { return nil }
+            value = value << 4 | Int(digit)
         }
         let width = digits.count
         // Hash notation keeps the high bits of each channel, so #abc is a0, b0, c0.

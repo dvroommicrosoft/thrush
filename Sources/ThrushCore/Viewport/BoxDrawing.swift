@@ -280,11 +280,6 @@ package struct BoxDrawing {
         var transposed = false
         var steps: [Step] = []
 
-        init(width: Int, height: Int) {
-            self.width = width
-            self.height = height
-        }
-
         var length: Int { transposed ? height : width }
         var depth: Int { transposed ? width : height }
 

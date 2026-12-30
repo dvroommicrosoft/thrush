@@ -681,7 +681,8 @@ public struct Terminal: Sendable {
                 generation &+= 1
             }
         case .commandMark: markCommand(parser.payload.bytes)
-        default:
+        case .indexedColor, .foregroundColor, .backgroundColor, .cursorColor, .restoreIndexedColors,
+             .restoreForegroundColor, .restoreBackgroundColor, .restoreCursorColor:
             let before = programColors
             programColors.apply(function, payload: parser.payload.bytes, palette: palette, cursor: cursorColor,
                                 reply: &reply)
@@ -851,7 +852,7 @@ public struct Terminal: Sendable {
     private var precedingCharacter: (column: Int, cell: Cell)? {
         guard screen.column > 0 else { return nil }
         let row = screen[row: screen.row]
-        let column = row.start(before: screen.column)
+        let column = row.start(of: screen.column - 1)
         return (column, row[column])
     }
 

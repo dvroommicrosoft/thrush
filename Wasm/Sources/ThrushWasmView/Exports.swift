@@ -374,10 +374,10 @@ func layout(handle: Int, width: Int, height: Int, inset: Int, scale: Double, pad
 @_expose(wasm, "thrush_theme")
 func theme(handle: Int) -> Int {
     let words = UnsafeRawPointer(input.base)
-    func color(_ index: Int) -> Terminal.RGB { rgb(words.loadUnaligned(fromByteOffset: index * 4, as: UInt32.self)) }
+    func color(_ index: Int) -> Terminal.RGB { .init(words.loadUnaligned(fromByteOffset: index * 4, as: UInt32.self)) }
     func derived(_ index: Int) -> Terminal.RGB? {
         let word = words.loadUnaligned(fromByteOffset: index * 4, as: UInt32.self)
-        return word > 0xffffff ? nil : rgb(word)
+        return word > 0xffffff ? nil : .init(word)
     }
     var ansi: [Terminal.RGB] = []
     ansi.reserveCapacity(16)
@@ -420,7 +420,7 @@ func selectionForeground(handle: Int) -> UInt32 {
 
 /// Takes the terminal's latest output into the view, scrolls history under a selection dragged past the rows' top or
 /// bottom, and makes its frame at `time`, in seconds on the clock the browser draws by. Leaves the frame in the output
-/// buffer as words, as `View.frame` lays them out, and returns their count, which is 0 until the view has something to
+/// buffer as words, as `View.pack` lays them out, and returns their count, which is 0 until the view has something to
 /// show. Unless `marksLinks`, as where a pointer finds them, a link shows nothing until it's engaged. Unless
 /// `showsCursor`, as while a spinner covers it, the cursor doesn't draw. Unless `focused`, a block cursor outlines its
 /// cell. With `cursorBlinks`, a focused cursor blinks unless the program chose a steady one, and unless the view
@@ -434,14 +434,17 @@ func frame(handle: Int, marksLinks: Bool, showsCursor: Bool, focused: Bool, time
     guard let metrics = view.viewport.metrics else { return 0 }
     view.display(terminals[handle]!.snapshot(), at: time)
     view.viewport.scrollSelection(at: time)
-    let accent = accent < 0 ? nil : rgb(UInt32(truncatingIfNeeded: accent))
+    let accent = accent < 0 ? nil : Terminal.RGB(UInt32(truncatingIfNeeded: accent))
     let shape: Terminal.CursorShape = switch cursorShape {
     case 1: .underline
     case 2: .bar
     default: .block
     }
-    return view.frame(metrics: metrics, marksLinks: marksLinks, showsCursor: showsCursor, focused: focused, at: time,
-                      cursorBlinks: cursorBlinks, cursorShape: shape, reducesMotion: reducesMotion, accent: accent)
+    guard let frame = view.viewport.frame(width: view.width, height: view.viewport.height, theme: view.theme,
+                                          accent: accent, marksLinks: marksLinks, showsCursor: showsCursor,
+                                          focused: focused, at: time, cursorBlinks: cursorBlinks, cursorShape: shape,
+                                          reducesMotion: reducesMotion) else { return 0 }
+    return view.pack(frame, metrics: metrics)
 }
 
 /// How many seconds after `time` the view next changes on its own, as an animation, blinking, held synchronized
@@ -644,7 +647,7 @@ private final class View {
         if let shown { viewport.display(shown) }
     }
 
-    /// Leaves the frame at the viewport's position in the output buffer, packed into words for JavaScript, and returns
+    /// Leaves the viewport's `frame` in the output buffer, packed into words for JavaScript, and returns
     /// their count. Floats are their bit patterns, and text is UTF-8, padded with zeros to a whole word.
     ///
     /// It starts with 16 words: 1 when the color table follows or else 0, then the clip's top and bottom, the first new
@@ -666,14 +669,7 @@ private final class View {
     /// count, then each step as 0 to fill at an alpha, x, y, width and height, 1 to move or 2 to draw a line to x and
     /// y, 3 for an arc's x1, y1, x2, y2 and radius, 5 for a curve's x1, y1, x2, y2, x and y, all floats, 4 to stroke or
     /// 6 to fill the path.
-    func frame(metrics: GridMetrics, marksLinks: Bool, showsCursor: Bool, focused: Bool, at time: Double,
-               cursorBlinks: Bool, cursorShape: Terminal.CursorShape, reducesMotion: Bool,
-               accent: Terminal.RGB?) -> Int {
-        guard let frame = viewport.frame(width: width, height: viewport.height, theme: theme, accent: accent,
-                                          marksLinks: marksLinks, showsCursor: showsCursor, focused: focused, at: time,
-                                          cursorBlinks: cursorBlinks, cursorShape: cursorShape,
-                                          reducesMotion: reducesMotion)
-        else { return 0 }
+    func pack(_ frame: Viewport.Frame, metrics: GridMetrics) -> Int {
         var cell = (x: Float.nan, y: Float.nan)
         if let cursor = viewport.cursor {
             cell = (metrics.x(cursor.column), viewport.y(cursor.row))
@@ -796,12 +792,6 @@ private final class View {
 /// A color as JavaScript passes it, `0xrrggbb`.
 private func word(_ color: Terminal.RGB) -> UInt32 {
     UInt32(color.red) << 16 | UInt32(color.green) << 8 | UInt32(color.blue)
-}
-
-/// The color in a word that holds `0xrrggbb`.
-private func rgb(_ word: UInt32) -> Terminal.RGB {
-    Terminal.RGB(red: UInt8(truncatingIfNeeded: word >> 16), green: UInt8(truncatingIfNeeded: word >> 8),
-                 blue: UInt8(truncatingIfNeeded: word))
 }
 
 /// A buffer that JavaScript reads or fills. A reply is put together in it from the start, so a frame or a layout goes

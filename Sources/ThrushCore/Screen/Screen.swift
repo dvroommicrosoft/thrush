@@ -512,7 +512,7 @@ extension Terminal {
         private mutating func join(_ scalar: Unicode.Scalar, width: Int, pen: Style, wraparound: Bool,
                                    insert: Bool) {
             let column = column
-            let start = self[row: row].start(before: column)
+            let start = self[row: row].start(of: column - 1)
             let character = self[row: row].stored(at: start)
             let widens = width > character.width
             guard !widens || start + width <= size.columns || wraparound else { return }

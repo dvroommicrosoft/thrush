@@ -7,11 +7,6 @@ extension Terminal {
         package let id: String?
         package let uri: String
 
-        package init(id: String?, uri: String) {
-            self.id = id
-            self.uri = uri
-        }
-
         // Links are the same when their bytes are, as a program sends them. Swift's `==` on strings would
         // also match canonically equivalent text, and link Unicode's normalization tables to do it.
         package static func == (a: Link, b: Link) -> Bool {

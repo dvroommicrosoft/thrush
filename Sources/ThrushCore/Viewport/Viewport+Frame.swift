@@ -8,11 +8,7 @@ extension Viewport {
         /// Whether a press or a menu holds the link down.
         package let pressed: Bool
         /// Whether a copy of the link is lifted into its menu, which leaves the link's cells empty.
-        package var lifted: Bool
-
-        package init(number: UInt32, pressed: Bool, lifted: Bool = false) {
-            (self.number, self.pressed, self.lifted) = (number, pressed, lifted)
-        }
+        package var lifted = false
 
         package var mark: LinkMark { lifted ? .lifted : pressed ? .pressed : .engaged }
     }
@@ -168,23 +164,12 @@ extension Viewport {
         return links
     }
 
-    /// The runs of the program's links in `range`: each stretch of cells whose styles name one link. Only rows whose
-    /// styles name one hold a run.
+    /// The runs of the program's links in `range`.
     private func programLinkRuns(in range: Range<Int>) -> [LinkRun] {
         guard let box else { return [] }
         var runs: [LinkRun] = []
         for y in range.clamped(to: 0..<box.terminal.rowCount) {
-            let row = box.terminal.row(atAbsoluteIndex: y)
-            guard row.styles.contains(where: { $0.link != 0 }) else { continue }
-            let end = row.trimmedLength
-            var x = 0
-            while x < end {
-                let link = row.style(of: row.stored(at: x), at: x).link
-                var next = x + 1
-                while next < end, row.style(of: row.stored(at: next), at: next).link == link { next += 1 }
-                if link != 0 { runs.append(LinkRun(number: link, row: y, columns: x..<next)) }
-                x = next
-            }
+            box.terminal.row(atAbsoluteIndex: y).appendLinkRuns(at: y, to: &runs)
         }
         return runs
     }

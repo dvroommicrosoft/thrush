@@ -475,17 +475,22 @@ extension Terminal {
         /// to join. A scalar meets a blank only after a wide character is dropped because it doesn't fit at the last
         /// column with autowrap off.
         mutating func append(_ scalar: Unicode.Scalar, before column: Int) {
-            let start = start(before: column)
+            let start = start(of: column - 1)
             let first = stored(at: start).scalar
             guard first != 0 else { return }
             clusters[start, default: String(Unicode.Scalar(first)!)].unicodeScalars.append(scalar)
         }
 
-        /// The column where the character that ends before `column` starts, stepping back over the second half
-        /// of a wide one.
-        func start(before column: Int) -> Int {
-            let previous = column - 1
-            return stored(at: previous).glyph == StoredCell.continuation ? max(0, previous - 1) : previous
+        /// The column where the character in `column` starts, which is the one before for the second half of a wide one.
+        func start(of column: Int) -> Int {
+            stored(at: column).glyph == StoredCell.continuation ? max(0, column - 1) : column
+        }
+
+        /// The columns the row gives its logical line, which ends here or goes on in a row that starts with `next`. A row
+        /// that wraps on runs to the edge, unless a wide character that couldn't fit in the last column left it unused.
+        func textEnd(before next: StoredCell?) -> Int {
+            guard let next else { return trimmedLength }
+            return next.width == 2 && stored(at: columns - 1).glyph == 0 ? columns - 1 : columns
         }
 
         /// The width of the character before `column` once `scalar` joins it, or nil when `scalar` starts a
@@ -499,7 +504,7 @@ extension Terminal {
             // takes a cluster.
             guard width == 0 || isRegionalIndicator || isSkinTone || !clusters.isEmpty && ColumnWidth.isEmoji(scalar)
             else { return nil }
-            let start = start(before: column)
+            let start = start(of: column - 1)
             let cell = stored(at: start)
             if width == 0 {
                 return scalar == 0xfe0f && cell.width == 1 && ColumnWidth.isNarrowEmoji(cell.scalar) ? 2 : cell.width

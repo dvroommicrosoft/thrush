@@ -20,10 +20,6 @@ package struct LinkFinder {
         package let number: UInt32
         package let link: Terminal.Link
         package var runs: [LinkRun]
-
-        package init(number: UInt32, link: Terminal.Link, runs: [LinkRun]) {
-            (self.number, self.link, self.runs) = (number, link, runs)
-        }
     }
 
     /// Found links take numbers from 2^31 up, past any number the program's link table gives.
@@ -35,8 +31,6 @@ package struct LinkFinder {
     /// with any change to their cells. A line keeps its links and their numbers until its rows change or it leaves
     /// the viewport.
     private var lines: [[UInt64]: [Found]] = [:]
-
-    package init() {}
 
     /// Reads every line again, as for another terminal, whose rows' generations count on their own. Numbers carry
     /// on, so a link held by its number never names one found later.
@@ -211,9 +205,22 @@ package struct LinkRun: Equatable {
     package let row: Int
     package let columns: Range<Int>
 
-    package init(number: UInt32, row: Int, columns: Range<Int>) {
-        (self.number, self.row, self.columns) = (number, row, columns)
-    }
-
     package var start: Viewport.Cell { .init(row: row, column: columns.lowerBound) }
+}
+
+extension Terminal.Row {
+    /// Appends the runs of the program's links in the row, which sits at `index`: each stretch of cells whose styles
+    /// name one link.
+    func appendLinkRuns(at index: Int, to runs: inout [LinkRun]) {
+        guard styles.contains(where: { $0.link != 0 }) else { return }
+        let end = trimmedLength
+        var start = 0
+        while start < end {
+            let link = style(of: stored(at: start), at: start).link
+            var next = start + 1
+            while next < end, style(of: stored(at: next), at: next).link == link { next += 1 }
+            if link != 0 { runs.append(LinkRun(number: link, row: index, columns: start..<next)) }
+            start = next
+        }
+    }
 }

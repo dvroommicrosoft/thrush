@@ -108,8 +108,6 @@ package struct Viewport {
     package private(set) var isResizedAhead = false
     /// The content that showed when a delete key went out, until content that changes it shows.
     var beforeDelete: Box?
-    /// The new shells and replays the content that last showed had seen, even once the view lets go of it.
-    private var newShells: UInt64 = 0, replays: UInt64 = 0
 
     package init(lifts: Bool = false) { self.lifts = lifts }
 
@@ -217,8 +215,9 @@ package struct Viewport {
 
     /// The content changes, to the program's next output, or to what a resize, a replay or a new shell makes of it.
     package mutating func display(_ next: consuming Terminal) {
-        let isReplay = next.replays != replays, isNewShell = next.newShells != newShells, ahead = isResizedAhead
-        (replays, newShells, isResizedAhead) = (next.replays, next.newShells, false)
+        let isReplay = next.replays != box?.terminal.replays, isNewShell = next.newShells != box?.terminal.newShells
+        let ahead = isResizedAhead
+        isResizedAhead = false
         // A copy resized ahead numbers its rows apart from the program's terminal, so the next content's rows could
         // match ones built or read here. Its lines are the same ones, so your place and the selection follow them
         // as they follow a resize.

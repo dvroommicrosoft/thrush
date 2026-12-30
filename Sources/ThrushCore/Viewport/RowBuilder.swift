@@ -64,20 +64,12 @@ package enum LinkMark: Hashable {
 /// The links on one row that its cells' styles don't name: the addresses found in its text, and the
 /// columns of the engaged link.
 package struct RowLinks: Hashable {
-    package var found: [Range<Int>]
-    package var engaged: [Range<Int>]
+    package var found: [Range<Int>] = []
+    package var engaged: [Range<Int>] = []
     /// How the engaged link's columns show.
-    package var engagedMark: LinkMark
+    package var engagedMark = LinkMark.engaged
     /// How the row's other links show, `.none` where a pointer finds them.
-    package var restingMark: LinkMark
-
-    package init(found: [Range<Int>] = [], engaged: [Range<Int>] = [], engagedMark: LinkMark = .engaged,
-                 restingMark: LinkMark = .resting) {
-        self.found = found
-        self.engaged = engaged
-        self.engagedMark = engagedMark
-        self.restingMark = restingMark
-    }
+    package var restingMark = LinkMark.resting
 }
 
 /// Builds the quads each row draws and remembers the rows it built, so a row that hasn't changed draws again
@@ -210,6 +202,7 @@ package struct RowBuilder {
         // Matches don't overlap, so only the one before the first that starts in the drawn rows can reach into them.
         let firstDrawn = Viewport.Cell(row: firstRow + drawn.lowerBound, column: 0)
         var firstMatch = max(0, matches.count(startingBefore: firstDrawn) - 1)
+        var blinks = false
         for y in drawn {
             let row = rows[y], line = firstRow + y
             let marks = links.indices.contains(y) ? links[y] : RowLinks()
@@ -227,7 +220,7 @@ package struct RowBuilder {
             if let row = next[key] ?? built[key] {
                 next[key] = row
                 if row.drawsAnything { frame.rows.append(Viewport.Frame.Row(id: row.id, top: top, quads: nil)) }
-                frame.blinks = frame.blinks || row.blinks
+                blinks = blinks || row.blinks
                 continue
             }
             // Past its stored cells a row is blank in the default style, which draws nothing unless selected or
@@ -244,22 +237,20 @@ package struct RowBuilder {
             next[key] = Built(id: id, drawsAnything: !quads.list.isEmpty, blinks: quads.blinks,
                               keepsContrast: quads.keepsContrast)
             if !quads.list.isEmpty { frame.rows.append(Viewport.Frame.Row(id: id, top: top, quads: quads.list)) }
-            frame.blinks = frame.blinks || quads.blinks
+            blinks = blinks || quads.blinks
             frame.rowsBuilt += 1
         }
         built = next
         if !terminal.images.kept.isEmpty || !listed.isEmpty { frame.images = list(terminal, metrics: metrics) }
         // A pending wrap puts the logical cursor just beyond the right margin.
-        var x = min(terminal.cursorColumn, columns - 1)
-        let drawsCursor = showsCursor && terminal.modes.cursorVisible && drawn.contains(cursorRow)
-            && x >= 0 && x < count
+        let column = min(terminal.cursorColumn, columns - 1)
+        let drawsCursor = showsCursor && terminal.modes.cursorVisible && drawn.contains(cursorRow) && column < count
         let blinking = drawsCursor && cursorBlinks && focused && terminal.modes.cursorBlinkOverride != false
         let shape = terminal.modes.cursorShape ?? cursorShape
         // The cursor has its own quads, so its blink builds no row.
         let hidden = cursorBlink.hides(blinking ? SIMD2(terminal.cursorColumn, cursorRow) : nil, at: time)
         if drawsCursor, !hidden {
-            let row = rows[cursorRow]
-            if x > 0, row[x].width == 0, row[x - 1].width == 2 { x -= 1 }
+            let row = rows[cursorRow], x = row.start(of: column)
             var quads = Quads(metrics: metrics)
             let span = x..<(x + max(1, row[x].width))
             let left = metrics.x(x)
@@ -287,7 +278,7 @@ package struct RowBuilder {
             frame.cursor = Viewport.Frame.Overlay(top: metrics.y(cursorRow) - Float(part), quads: quads.list, clip: frame.clip)
         }
         frame.glyphs = firstGlyph..<UInt32(keys.count)
-        fades = frame.blinks && !reducesMotion
+        fades = blinks && !reducesMotion
         if fades { frame.blinkOpacity = TextBlink.opacity(at: time) }
         return frame
     }

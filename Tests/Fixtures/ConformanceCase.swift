@@ -22,11 +22,7 @@ package struct ConformanceCase: Decodable, Sendable {
         var ansi: [String]
 
         var thrushPalette: Terminal.Palette {
-            func rgb(_ text: String) -> Terminal.RGB {
-                let value = UInt32(text.dropFirst(), radix: 16) ?? 0
-                return Terminal.RGB(red: UInt8(value >> 16), green: UInt8(truncatingIfNeeded: value >> 8),
-                                    blue: UInt8(truncatingIfNeeded: value))
-            }
+            func rgb(_ text: String) -> Terminal.RGB { .init(UInt32(text.dropFirst(), radix: 16) ?? 0) }
             return Terminal.Palette(foreground: rgb(foreground), background: rgb(background), ansi: ansi.map(rgb))
         }
     }

@@ -142,14 +142,6 @@ extension Terminal.Buffer {
         return newestFirst
     }
 
-    /// The cells a row contributes to its logical line. A continued row runs to the edge, or stops
-    /// one cell short when a wide glyph wrapped from its last column. The last row ends at its text.
-    private func usedLength(of group: ArraySlice<Terminal.Row>, at index: Int, width: Int) -> Int {
-        if index + 1 == group.endIndex { return group[index].trimmedLength }
-        let wideWrapped = group[index].stored(at: width - 1).glyph == 0 && group[index + 1].stored(at: 0).width == 2
-        return wideWrapped ? width - 1 : width
-    }
-
     /// Rewraps a logical line's rows at a new width, keeping the first row's cells in place.
     /// A wide glyph that would straddle an edge starts on the next row.
     private func appendReflowed(
@@ -161,7 +153,7 @@ extension Terminal.Buffer {
         var used = 0
         for index in source.indices {
             let line = source[index]
-            let end = usedLength(of: source, at: index, width: oldWidth)
+            let end = line.textEnd(before: index + 1 < source.endIndex ? source[index + 1].stored(at: 0) : nil)
             var column = 0
             while column < end {
                 var count = min(end - column, newWidth - used)

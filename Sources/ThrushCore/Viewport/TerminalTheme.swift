@@ -41,18 +41,18 @@ public struct TerminalTheme: Equatable, Sendable {
 
     /// The default terminal theme for a dark system appearance.
     public static let dark = TerminalTheme(
-        palette: .init(foreground: rgb(0xe3eaf0), background: rgb(0x131d27), ansi: [
+        palette: .init(foreground: .init(0xe3eaf0), background: .init(0x131d27), ansi: [
             0x0b1016, 0xff6f74, 0x74d392, 0xf0b73f, 0x6eb7ff, 0xc598f0, 0x33cbdc, 0xc1cdd4,
             0x8697a4, 0xff9793, 0x9ce7a3, 0xffd476, 0xa9cfff, 0xd8b6ff, 0x6ee8ef, 0xf4f7f9
-        ].map(rgb)), cursor: rgb(0xfd9a01), selection: rgb(0x466b85)
+        ].map(Terminal.RGB.init)), cursor: .init(0xfd9a01), selection: .init(0x466b85)
     )
 
     /// The default terminal theme for a light system appearance.
     public static let light = TerminalTheme(
-        palette: .init(foreground: rgb(0x233442), background: rgb(0xfbfdfe), ansi: [
+        palette: .init(foreground: .init(0x233442), background: .init(0xfbfdfe), ansi: [
             0x000000, 0xb40032, 0x00672c, 0x7a5d00, 0x005e9e, 0x823d93, 0x006971, 0x6d767c,
             0x586d7b, 0xc9003e, 0x007634, 0x856100, 0x0069a2, 0x982b9b, 0x007278, 0x757575
-        ].map(rgb)), cursor: rgb(0x995500), selection: rgb(0x7391a6)
+        ].map(Terminal.RGB.init)), cursor: .init(0x995500), selection: .init(0x7391a6)
     )
 
     /// The color of selected text, for the controls drawn in the selection's colors too.
@@ -67,10 +67,6 @@ public struct TerminalTheme: Equatable, Sendable {
     package func backgroundOpacity(under program: Terminal.ProgramColors) -> Float {
         program[.background] == nil ? Float(min(max(backgroundOpacity, 0), 1)) : 1
     }
-}
-
-private func rgb(_ hex: UInt32) -> Terminal.RGB {
-    Terminal.RGB(red: UInt8(hex >> 16), green: UInt8(truncatingIfNeeded: hex >> 8), blue: UInt8(truncatingIfNeeded: hex))
 }
 
 /// The first 256 entries hold indexed terminal colors. A direct RGB token bypasses this table.
@@ -117,9 +113,7 @@ package enum Paint {
     /// paper's own color stays hidden, as the program meant.
     package static func legible(_ ink: UInt32, on paper: UInt32, in table: [Terminal.RGB]) -> UInt32 {
         func color(_ token: UInt32) -> Terminal.RGB {
-            guard token & 0x80000000 != 0 else { return table[Int(token)] }
-            return Terminal.RGB(red: UInt8(truncatingIfNeeded: token >> 16),
-                                green: UInt8(truncatingIfNeeded: token >> 8), blue: UInt8(truncatingIfNeeded: token))
+            token & 0x80000000 == 0 ? table[Int(token)] : Terminal.RGB(token)
         }
         let text = color(ink), back = color(paper)
         let a = text.luminance + 0.05, b = back.luminance + 0.05
@@ -160,7 +154,7 @@ package extension Terminal.RGB {
     }
 
     /// Black or white, whichever contrasts more with this color, for text drawn on it.
-    var ink: Terminal.RGB { isDark ? .init(red: 255, green: 255, blue: 255) : .init(red: 0, green: 0, blue: 0) }
+    var ink: Terminal.RGB { .init(isDark ? 0xffffff : 0) }
 
     /// Whether white text contrasts more than black on this color. WCAG's contrast ratio with white, whose luminance
     /// is 1, is 1.05 over this color's luminance plus 0.05, and with black, whose luminance is 0, it's the color's

@@ -33,14 +33,11 @@ package struct LocalAddresses {
             guard let address = url.link.localAddress else { continue }
             printed.append((url.runs[0].row - top, url.runs[0].columns.lowerBound, address))
         }
-        for (y, row) in rows.enumerated() where row.generation > read && row.styles.contains(where: { $0.link != 0 }) {
-            var link: UInt32 = 0
-            for x in 0..<row.trimmedLength {
-                let style = row.style(of: row.stored(at: x), at: x)
-                guard style.link != link else { continue }
-                link = style.link
-                if let address = terminal.link(for: style)?.localAddress { printed.append((y, x, address)) }
-            }
+        var runs: [LinkRun] = []
+        for (y, row) in rows.enumerated() where row.generation > read { row.appendLinkRuns(at: y, to: &runs) }
+        for run in runs {
+            guard let address = terminal.screen.links[run.number]?.localAddress else { continue }
+            printed.append((run.row, run.columns.lowerBound, address))
         }
         for (_, _, address) in printed.sorted(by: { ($0.row, $0.column) < ($1.row, $1.column) }) {
             addresses.removeAll { $0.utf8.elementsEqual(address.utf8) }

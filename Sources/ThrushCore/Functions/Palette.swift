@@ -21,9 +21,10 @@ extension Terminal {
         /// The cursor color when the app's theme supplies none.
         package static let white = RGB(0xffffff)
 
-        fileprivate init(_ packed: UInt32) {
-            self.init(red: UInt8(packed >> 16), green: UInt8(truncatingIfNeeded: packed >> 8),
-                      blue: UInt8(truncatingIfNeeded: packed))
+        /// The color in the low three bytes of `hex`, `0xrrggbb`.
+        package init(_ hex: UInt32) {
+            self.init(red: UInt8(truncatingIfNeeded: hex >> 16), green: UInt8(truncatingIfNeeded: hex >> 8),
+                      blue: UInt8(truncatingIfNeeded: hex))
         }
     }
 

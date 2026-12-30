@@ -74,10 +74,6 @@ private func draw(_ viewport: inout Viewport, accent: Terminal.RGB? = nil, at ti
 }
 
 @Test func textOnTheThemesColorsKeepsItsContrastWhileAProgramsOwnColorsDrawAsItChose() throws {
-    func rgb(_ hex: UInt32) -> Terminal.RGB {
-        Terminal.RGB(red: UInt8(truncatingIfNeeded: hex >> 16), green: UInt8(truncatingIfNeeded: hex >> 8),
-                     blue: UInt8(truncatingIfNeeded: hex))
-    }
     // The ink of each glyph and line in the first row, left to right.
     func inks(_ text: String, theme: TerminalTheme = .light) throws -> [Terminal.RGB] {
         let terminal = Terminal(columns: 10, rows: 1, text)
@@ -85,19 +81,19 @@ private func draw(_ viewport: inout Viewport, accent: Terminal.RGB? = nil, at ti
         let frame = draw(&builder, terminal, theme: theme)
         let colors = try #require(frame.colors)
         return try #require(frame.rows.first?.quads).filter { $0.material == Material.glyph || $0.y > 0 }.map {
-            $0.paint & 0x80000000 == 0 ? colors[Int($0.paint)] : rgb($0.paint)
+            $0.paint & 0x80000000 == 0 ? colors[Int($0.paint)] : Terminal.RGB($0.paint)
         }
     }
-    let white = rgb(0xffffff), gray = rgb(0x757575), blue = rgb(0x005e9e)
+    let white = Terminal.RGB(0xffffff), gray = Terminal.RGB(0x757575), blue = Terminal.RGB(0x005e9e)
     // Bright white on the theme's blue and on a standard blue, on the theme's background, on its own blue as hidden
     // text, as a powerline separator, as the program's own RGB pair, and a standard gray on the theme's blue.
     let line = "\(esc)[97;44ma\(esc)[48;5;24mb\(esc)[0;97mc\(esc)[34;44md"
         + "\(esc)[97;44m\u{E0B0}\(esc)[0;38;2;117;117;117;48;2;0;94;158me\(esc)[0;38;5;250;44mf"
     #expect(try inks(line) == [white, white, gray, blue, gray, gray, white])
     // Once the program sets the blue, it's the program's, so the standard gray on it is the program's own pair.
-    #expect(try inks("\(esc)]4;4;#005e9e\u{7}\(esc)[38;5;250;44mf") == [rgb(0xbcbcbc)])
+    #expect(try inks("\(esc)]4;4;#005e9e\u{7}\(esc)[38;5;250;44mf") == [.init(0xbcbcbc)])
     // In the dark theme, text on its light blue takes black.
-    #expect(try inks("\(esc)[97;44ma", theme: .dark) == [rgb(0x000000)])
+    #expect(try inks("\(esc)[97;44ma", theme: .dark) == [.init(0x000000)])
     // An underline keeps its contrast too, under a blank cell as under text.
     #expect(try inks("\(esc)[38;5;250;44;4m ") == [white])
 }
@@ -339,7 +335,7 @@ private func draw(_ viewport: inout Viewport, accent: Terminal.RGB? = nil, at ti
             let time = start + hiddenFrom + offset
             var fresh = RowBuilder()
             let frame = draw(&fresh, terminal, at: time)
-            #expect(frame.blinks && frame.blinkOpacity == 0, "At \(time)")
+            #expect(frame.blinkOpacity == 0, "At \(time)")
             // It sleeps until the fade in.
             #expect(abs(fresh.nextFrame(after: time)! - (start + hiddenUntil)) < 1e-6, "At \(time)")
             // A view that last drew mid-fade, and missed every frame since, still draws it hidden.
@@ -369,7 +365,8 @@ private func draw(_ viewport: inout Viewport, accent: Terminal.RGB? = nil, at ti
     var builder = RowBuilder()
     for (bytes, blinks) in cases {
         terminal.write("\(esc)[2J\(esc)[H" + bytes + "\(esc)[0m")
-        #expect(draw(&builder, terminal).blinks == blinks, "\(bytes.debugDescription)")
+        _ = draw(&builder, terminal)
+        #expect((builder.nextFrame(after: 0) != nil) == blinks, "\(bytes.debugDescription)")
     }
 }
 

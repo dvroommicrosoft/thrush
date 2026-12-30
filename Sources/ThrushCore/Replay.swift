@@ -302,7 +302,7 @@ extension Terminal {
                 setStyle(edge.style)
                 write("界")
             } else {
-                let start = row.start(before: columns)
+                let start = row.start(of: columns - 1)
                 let cell = row[start]
                 move(toColumn: start)
                 setStyle(cell.style)
@@ -335,7 +335,7 @@ extension Terminal {
         @discardableResult
         mutating func reprint(endingBefore column: Int, in row: Row, at index: Int, insert: Bool) -> Bool {
             guard column > 0 else { return false }
-            let start = row.start(before: column)
+            let start = row.start(of: column - 1)
             let cell = row[start]
             guard !cell.text.isEmpty else { return false }
             write(csi + "\(index - originTop + 1);\(start + 1)H")

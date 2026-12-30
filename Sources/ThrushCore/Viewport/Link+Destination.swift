@@ -112,7 +112,8 @@ private func isPlainAuthority(_ rest: ArraySlice<UInt8>) -> Bool {
     let authority = rest.dropFirst(2).prefix { !"/?#".utf8.contains($0) }
     var host = authority
     if let colon = authority.lastIndex(of: UInt8(ascii: ":")), !authority[colon...].contains(UInt8(ascii: "]")) {
-        guard let port = number(authority[(colon + 1)...], digits: 5), port <= 65_535 else { return false }
+        let port = authority[(colon + 1)...]
+        guard port.count <= 5, (port.number ?? .max) <= 65_535 else { return false }
         host = authority[..<colon]
     }
     if host.first == UInt8(ascii: "[") {
@@ -127,14 +128,8 @@ private func isPlainAuthority(_ rest: ArraySlice<UInt8>) -> Bool {
     guard isDigit(labels.last!.first!) else { return true }
     let parts = host.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
     return parts.count == 4 && parts.allSatisfy { part in
-        (part.count == 1 || part.first != UInt8(ascii: "0")) && (number(part, digits: 3) ?? 256) <= 255
+        (part.count == 1 || part.first != UInt8(ascii: "0")) && (part.number ?? .max) <= 255
     }
-}
-
-/// The value of one to `digits` decimal digits, or `nil` for anything else.
-private func number(_ text: ArraySlice<UInt8>, digits: Int) -> Int? {
-    guard (1...digits).contains(text.count), text.allSatisfy(isDigit) else { return nil }
-    return text.reduce(0) { $0 * 10 + Int($1 - UInt8(ascii: "0")) }
 }
 
 /// A file URI's path with its escapes decoded, or `nil` when it's empty, isn't UTF-8 or holds a control, which
@@ -170,7 +165,8 @@ private func isLetter(_ byte: UInt8) -> Bool { (UInt8(ascii: "a")...UInt8(ascii:
 
 private func isDigit(_ byte: UInt8) -> Bool { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) }
 
-private func hexValue(_ byte: UInt8) -> UInt8? {
+/// The value of a hex digit in either case, or `nil` for any other byte.
+func hexValue(_ byte: UInt8) -> UInt8? {
     if isDigit(byte) { return byte - UInt8(ascii: "0") }
     let lower = byte | 0x20
     return lower >= UInt8(ascii: "a") && lower <= UInt8(ascii: "f") ? lower - UInt8(ascii: "a") + 10 : nil
