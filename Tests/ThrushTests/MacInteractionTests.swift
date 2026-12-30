@@ -376,6 +376,48 @@ private struct FocusedTerminal: View {
     #expect(host.view.viewport.shown.first?.text == "Line 7")
 }
 
+/// A scroll into history keeps the rows it reached in view while output streams below them, during the scroll and
+/// after it, and the history scroll view's clip view stays where the viewport is.
+@Test func appKitScrollIntoHistoryHoldsItsPlaceWhileOutputStreams() throws {
+    let host = try MacInputFixture()
+    fit(host.view, rows: 4)
+    var terminal = Terminal(columns: 12, rows: 4)
+    _ = terminal.write((1...20).map { "Line \($0)" }.joined(separator: "\r\n").utf8)
+    host.view.display(terminal)
+    let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -1, wheel2: 0,
+                                     wheel3: 0))
+    host.input.scrollWheel(with: try #require(NSEvent(cgEvent: wheel)))
+    let history = try #require(descendant(NSScrollView.self, in: host.view))
+    let viewport = { host.view.viewport }
+    let scale = try #require(host.view.metrics?.scale)
+    func stream(_ lines: ClosedRange<Int>) {
+        for line in lines {
+            _ = terminal.write("\r\nLine \(line)".utf8)
+            host.view.display(terminal)
+        }
+    }
+    func expectHeld(_ top: String) {
+        #expect(viewport().shown.first?.text == top && !viewport().isAtLatest)
+        #expect(Int((history.contentView.bounds.minY * scale).rounded()) == viewport().position)
+    }
+
+    // A trackpad's live scroll moves the clip view, as AppKit does.
+    NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: history)
+    try #require(viewport().isScrolling)
+    history.contentView.scroll(to: NSPoint(x: 0, y: CGFloat(viewport().latest - 5 * viewport().rowHeight) / scale))
+    history.reflectScrolledClipView(history.contentView)
+    let top = try #require(viewport().shown.first?.text)
+    try #require(top == "Line 12")
+    stream(21...30)
+    expectHeld(top)
+    #expect(viewport().isScrolling)
+
+    NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: history)
+    waitUntil { !viewport().isScrolling }
+    stream(31...40)
+    expectHeld(top)
+}
+
 /// Wheels and trackpads scroll a program that takes scrolling, and Shift keeps them local.
 @Test func appKitScrollingReachesFullScreenProgramsAsWheelReportsOrArrows() throws {
     let host = try MacInputFixture()
