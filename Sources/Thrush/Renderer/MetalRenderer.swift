@@ -100,6 +100,8 @@ final class MetalRenderer {
         }
         encoder.setVertexBuffer(colorTable, offset: 0, index: 2)
         atlas.smoothing.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 3) }
+        // Metal wants every buffer the shader names bound, so a frame before the first glyph binds an empty table.
+        tileTable = try tileTable ?? self.buffer(of: tiles)
         encoder.setVertexBuffer(tileTable, offset: 0, index: 5)
         let decorations = metrics.decorations
         let line = SIMD4(decorations.thickness, decorations.curl, Float(metrics.advancePixels), metrics.x(0))
@@ -165,10 +167,11 @@ final class MetalRenderer {
                    images: Set(quads.lazy.filter { $0.material == Material.image }.map(\.glyph)))
     }
 
-    /// A buffer of its own for `values`, so a frame still drawing keeps the last one's.
+    /// A buffer of its own for `values`, so a frame still drawing keeps the last one's. An empty one has room for one
+    /// value, since Metal checks that a bound buffer fits the type the shader reads.
     private func buffer<Value>(of values: [Value]) throws -> any MTLBuffer {
         try values.withUnsafeBytes { bytes in
-            guard let buffer = bytes.isEmpty ? context.device.makeBuffer(length: 1)
+            guard let buffer = bytes.isEmpty ? context.device.makeBuffer(length: MemoryLayout<Value>.stride)
                 : context.device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count)
             else { throw RendererFailure.allocation }
             return buffer

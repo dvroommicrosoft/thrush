@@ -1010,10 +1010,12 @@ private struct TranslucentTerminal: View {
 }
 
 /// A frame of image 7 in a box 4 columns wide and 2 rows tall at the grid's top left, whose second row is selected.
-/// Its rows bring their quads unless the renderer `kept` them.
+/// Its rows bring their quads unless the renderer `kept` them, and it carries the color table, as a core's frame does
+/// after a start over.
 private func imageFrame(_ images: [Viewport.Frame.Image], kept: Bool = false,
                         metrics: GridMetrics = .init(scale: 2)) -> Viewport.Frame {
     var frame = Viewport.Frame(glyphs: 0..<0, clip: metrics.clip(height: Probe.canvasHeight))
+    frame.colors = Paint.table(.dark, .init())
     frame.rows = (0..<2).map { row in
         let quad = Quad(x: metrics.x(0), y: 0, width: metrics.x(4) - metrics.x(0),
                         height: Float(metrics.rowHeightPixels), paint: UInt32(row * metrics.rowHeightPixels) << 16,
