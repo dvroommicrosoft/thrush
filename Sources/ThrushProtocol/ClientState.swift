@@ -121,7 +121,8 @@ package struct ClientState: Sendable {
     private var applied = Terminal.Size(columns: 80, rows: 24)
     /// Whether the server is catching a connected socket up after it fell behind, so the next binary message is a replay.
     package private(set) var catchingUp = false
-    private var hasSeenReady = false
+    /// Whether the terminal has had a screen, from a shell's first ready or its replay.
+    private var hasScreen = false
     private var held = (count: 0, bytes: 0)
     private var retryDelay = 250
     /// Whether the client has a command to type at the first prompt of the shell it starts. It types it once, and
@@ -153,11 +154,10 @@ package struct ClientState: Sendable {
             guard a == attachment else { return }
             switch status {
             case .connecting:
-                // A fresh ready after the client has seen one means the server replaced a shell that ended.
-                let replaced = hasSeenReady && !resumed
-                // A shell resumed at the first ready was already running, so the client didn't start it.
-                if replaced || (resumed && !hasSeenReady) { command = false }
-                hasSeenReady = true
+                // A fresh ready once the terminal has a screen means the server replaced a shell that ended.
+                let replaced = hasScreen && !resumed
+                // A shell resumed before the terminal has a screen was already running, so the client didn't start it.
+                if replaced || (resumed && !hasScreen) { command = false }
                 retryDelay = 250
                 if resumed {
                     enter(.resuming, perform)
@@ -263,6 +263,7 @@ package struct ClientState: Sendable {
 
     /// Brings a shell the server just readied up to date, then lets input through.
     private mutating func activate(_ perform: (Action) -> Void) {
+        hasScreen = true
         resizeIfNeeded(perform)
         perform(.report)
         if !command { releaseHeld(perform) }

@@ -205,6 +205,15 @@ struct ClientStateTests {
         _ = client(.dropped(attachment: 1, code: 1006))
         _ = client(.input(count: 1, typed: true))
         #expect(client(.ready(attachment: 3, resumed: false)) == [.discard, .startNewShell(size(80, 24)), .report, .status(.connected)])
+
+        // A shell that ended before its replay arrived left nothing on screen, so the next one starts the terminal.
+        var unseen = Client()
+        _ = unseen(.attach(reclaim: false))
+        _ = unseen(.ready(attachment: 1, resumed: true))
+        _ = unseen(.dropped(attachment: 1, code: 1006))
+        _ = unseen(.input(count: 1, typed: true))
+        _ = unseen(.expire(timer: unseen.timer))
+        #expect(unseen(.ready(attachment: 3, resumed: false)) == [.reset(size(80, 24)), .report, .release, .status(.connected)])
     }
 
     @Test func holdsAtMost256InputsAnd64KiB() {
