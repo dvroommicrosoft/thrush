@@ -55,6 +55,9 @@ jobs:
       - name: Give unchanged files their earlier times
         run: scripts/build-times.py restore
       - name: Build and test
+        # Metal's validation layer stops the run at a draw that misuses Metal, which no picture would show.
+        env:
+          MTL_DEBUG_LAYER: "1"
         run: swift test
       - name: Check the end-to-end runners' retries with stubs
         run: python3 -B Tests/E2E/retries_test.py
