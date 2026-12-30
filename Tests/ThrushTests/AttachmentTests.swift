@@ -145,7 +145,8 @@ private actor RetryClock {
     await actor.trace(inputWrites: { bytes in writes.withLock { $0.append(String(decoding: bytes, as: UTF8.self)) } })
     peer.resumeNextAttachment = true
 
-    // The client still believes the socket is open, so the write fails on its way.
+    // The client still believes the socket is open, so the write fails on its way, or never begins if the client hears
+    // the socket close first.
     await clock.pause()
     latest.withLock { $0 }?.cancel(with: .goingAway, reason: nil)
     await #expect(throws: (any Error).self) { try await actor.send(.text("uncertain")) }
@@ -157,13 +158,14 @@ private actor RetryClock {
     await clock.advance()
     try await actor.reaches(.resuming)
     try await actor.send(.key(.left))
-    #expect(writes.withLock { $0 } == ["uncertain"])
+    let uncertain = writes.withLock { $0 }
+    #expect([[], ["uncertain"]].contains(uncertain))
 
     try await peer.send("\(esc)[?1h\(esc)[?2004h", to: actor)
     let typed = ["\(esc)OA", "\(esc)[200~a\rb\(esc)[201~", "\(esc)OD"]
     try await waitFor("The shell must hear every key.") { peer.receivedBinary.count == typed.count }
     #expect(peer.receivedBinary == typed)
-    #expect(writes.withLock { $0 } == ["uncertain"] + typed)
+    #expect(writes.withLock { $0 } == uncertain + typed)
 }
 
 /// A client that detaches while it waits to retry opens nothing when the wait ends.
