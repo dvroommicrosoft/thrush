@@ -73,26 +73,6 @@ import UIKit
 }
 
 #if os(macOS)
-/// SwiftUI reopens a `Window` scene in the same window it closed, with the view still in it. A scroll and a blink
-/// each draw there as they did before the window closed.
-@Test
-func aReopenedWindowDrawsScrollsAndBlinks() async throws {
-    let (view, window) = try frontTestView()
-    defer { window.close() }
-    let grid = try #require(view.gridSize)
-    var terminal = Terminal(size: grid)
-    for i in 0..<grid.rows * 3 { terminal.write("row \(i)\r\n") }
-    view.display(terminal)
-    view.cursorBlinks = true
-    try await waitForFrame(of: view, "The first output")
-
-    window.close()
-    window.orderFront(nil)
-    try await waitForFrame(of: view, "The blink")
-    view.updateViewport { _ = $0.scroll(by: -3 * $0.rowHeight) }
-    try await waitForFrame(of: view, "The scroll")
-}
-
 /// A frame the program's answer misses draws the terminal resized to the canvas's grid, and the answer replaces it,
 /// though a resize from the same lines numbers it the same.
 @Test

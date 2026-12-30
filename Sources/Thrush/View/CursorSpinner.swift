@@ -135,7 +135,7 @@ extension TerminalMetalView {
     func updateCursorSpinner() {
         guard let spinner = cursorSpinner else { return }
         let (cell, ink) = spinnerCell
-        guard let side = metrics?.pointSize, !cell.isEmpty, bounds.contains(cell), active, isInOpenWindow else {
+        guard let side = metrics?.pointSize, !cell.isEmpty, bounds.contains(cell), active else {
             spinner.setAnimating(false)
             spinner.isHidden = true
             return

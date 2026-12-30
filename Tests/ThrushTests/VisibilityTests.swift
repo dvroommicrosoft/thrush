@@ -112,24 +112,35 @@ private final class SubmittedFrame {
     #expect(metalView.viewport.terminal == nil)
 }
 
-/// A closed window the app keeps to show again, as a SwiftUI `Window` scene does, keeps its shell and draws nothing.
-/// Showing it again draws what the shell wrote meanwhile, whether it comes to the front without the keyboard or
-/// opens behind another window.
+/// A closed window the app keeps to show again, as a SwiftUI `Window` scene does, keeps its shell, ends its scroll and
+/// draws nothing, and its clip view moves nothing. Showing it again draws what the shell wrote meanwhile, whether it
+/// comes to the front without the keyboard or opens behind another window, and blinks as it did before.
 @Test func aClosedWindowKeepsItsShellAndDrawsNothing() async throws {
     let peer = try await ShellTestPeer()
     defer { peer.stop() }
     let client = peer.client()
     defer { await client.close() }
     let metalView = TerminalMetalView(frame: .zero)
+    metalView.prefersNonBlinkingCursor = false
     let window = testWindow(CGRect(x: 0, y: 0, width: 440, height: 240), uncovered: true)
     window.contentView = NSHostingView(rootView: TerminalView(client)
         .environment(\.terminalProbe, .init(metalView: metalView)))
     window.orderFront(nil)
     defer { window.close() }
     try await waitFor("the window's shell") { await client.actor.status == .connected }
+    try peer.send((1...40).map { "line \($0)\r\n" }.joined())
+    try await waitFor("history") { metalView.viewport.historyCount > 0 }
+    let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -1, wheel2: 0,
+                                     wheel3: 0))
+    metalView.macInput.scrollWheel(with: try #require(NSEvent(cgEvent: wheel)))
+    let history = try #require(descendant(NSScrollView.self, in: metalView))
 
     for (index, open) in [{ window.orderFront(nil) }, { window.order(.below, relativeTo: 0) }].enumerated() {
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: history)
+        try #require(metalView.viewport.isScrolling)
         window.close()
+        history.contentView.setBoundsOrigin(.zero)
+        #expect(!metalView.viewport.isScrolling && metalView.viewport.isAtLatest)
         let drawn = metalView.submissionCount
         try peer.send("written while closed \(index)")
         try await waitFor("the unseen output") { client.hasUnseenOutput }
@@ -138,6 +149,12 @@ private final class SubmittedFrame {
         try await waitFor("the reopened window's frame") {
             !client.hasUnseenOutput && metalView.submissionCount > drawn
                 && metalView.viewport.shown.contains { $0.text.hasSuffix("written while closed \(index)") }
+        }
+        #expect(metalView.viewport.isAtLatest && history.contentView.bounds.minY > 0)
+        if index == 0 {
+            metalView.drawsFocused = true
+            let shown = metalView.submissionCount
+            try await waitFor("the cursor blinking") { metalView.submissionCount > shown + 2 }
         }
     }
     #expect(!window.isKeyWindow)

@@ -36,9 +36,6 @@ extension TerminalMetalView {
     /// ``Viewport/output(barHeight:)`` finds it.
     func output(barHeight: CGFloat = 0) -> Selection? { viewport.output(barHeight: pixels(barHeight)) }
 
-    /// Selects a command's output.
-    func select(output: Selection) { updateViewport { $0.selection = output } }
-
     /// The color the bar a jump lands on draws in: the system accent on a Mac, and the view's tint on iPhone.
     var accent: Terminal.RGB? {
         #if os(macOS)
@@ -50,7 +47,8 @@ extension TerminalMetalView {
         #endif
     }
 
-    private func pixels(_ points: CGFloat) -> Int { Int((points * (metrics?.scale ?? 1)).rounded(.up)) }
+    /// A bar's height in the viewport's device pixels, rounded up, so nothing it shows sits under the bar.
+    func pixels(_ points: CGFloat) -> Int { Int((points * (metrics?.scale ?? 1)).rounded(.up)) }
 }
 
 #if os(iOS)

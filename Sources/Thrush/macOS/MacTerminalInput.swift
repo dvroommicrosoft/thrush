@@ -11,9 +11,8 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     private var marked = NSAttributedString()
     private var insertion = NSRange(location: 0, length: 0)
     private var preview: NSTextView?
-    /// When a displaced terminal's primary button came down, which may reclaim its client as a click.
-    private var displacedClick: TimeInterval?
-    private var singleClick: Task<Void, Never>?
+    /// A displaced terminal's click, which reclaims its client unless another press or a scroll follows.
+    private var displacedClick: Task<Void, Never>?
     /// The scroll view that scrolls history, built and placed in the window when a scroll first needs it, or as the
     /// terminal shows under a title bar that draws its background. A scroll view lays out macOS's scroll edge effects
     /// as it joins a window or leaves it, and AppKit lays out every scroll view in a window as the window resizes, so
@@ -24,8 +23,15 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     /// scroll. Each one's scroll edge effect lays out in a pass of its own as the window resizes, even a hidden one
     /// whose size holds, so without that a resize's work grows with the window's hidden tabs.
     var holdsHistoryLayout = false {
-        didSet { placeHistoryUnderTitleBar() }
+        didSet {
+            placeHistoryUnderTitleBar()
+            // AppKit can move the clip view of a window that closed, so it goes back to where the terminal is.
+            if oldValue, !holdsHistoryLayout { syncHistory() }
+        }
     }
+    /// Whether a person sees the terminal. The scroll view can post while nobody does, as AppKit moves the clip view of a
+    /// window that closed or a glide's timer ends it. The Metal view may be gone by then, so the window comes first.
+    private var isShown: Bool { window != nil && !holdsHistoryLayout }
     /// Latest and find's bar, each built the first time it shows, so a new terminal costs neither.
     private var latest: MacLatestControl?
     private var findBar: MacFindBar?
@@ -69,12 +75,6 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func invalidateAccessibleText() {
-        previousGeneration = nil
-        accessibilityText = nil
-        accessibleLinks = nil
-    }
-
     func refresh() {
         if !metalView.acceptsTerminalInput { discardComposition() }
         if previousGeneration != metalView.viewport.terminal?.generation || previousOffset != metalView.viewport.offset {
@@ -82,7 +82,7 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
             accessibleLinks = nil
             previousGeneration = metalView.viewport.terminal?.generation
             previousOffset = metalView.viewport.offset
-            if isInOpenWindow, NSWorkspace.shared.isVoiceOverEnabled {
+            if isShown, NSWorkspace.shared.isVoiceOverEnabled {
                 NSAccessibility.post(element: self, notification: .valueChanged)
             }
         }
@@ -120,7 +120,8 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
-        guard let window else { return }
+        // No event tells a terminal outside a window that the pointer left it.
+        guard let window else { return watchModifiers(false) }
         NotificationCenter.default.addObserver(self, selector: #selector(takeUnclaimedKeyboard),
                                                name: NSWindow.didBecomeKeyNotification, object: window)
         // Taking the keyboard now lets the first frame draw a focused cursor. SwiftUI hears `firstResponder` by
@@ -134,7 +135,7 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     /// The terminal takes the keyboard as its window opens or becomes key while no view in it holds the keyboard, as
     /// a terminal window's does. A field the app focused keeps it, and of two terminals in a window the first takes it.
     @objc private func takeUnclaimedKeyboard() {
-        guard let window, window.firstResponder === window, isInOpenWindow, !isHiddenOrHasHiddenAncestor else { return }
+        guard let window, window.firstResponder === window, !isHiddenOrHasHiddenAncestor else { return }
         window.makeFirstResponder(self)
     }
 
@@ -481,7 +482,7 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     @objc func selectOutput(_ sender: Any?) {
         guard let output = (sender as? NSMenuItem)?.representedObject as? Selection ?? metalView.output(barHeight: barHeight)
         else { return }
-        metalView.select(output: output)
+        metalView.selection = output
         readingCaret = nil
         selectionDidChange()
     }
@@ -663,12 +664,11 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     // MARK: - Pointer and selection
 
     override func mouseDown(with event: NSEvent) {
-        cancelDisplacedClick()
+        displacedClick?.cancel()
         let outcome = press(.left, event)
         showCursor()
         // ⌘ can't reach the program, so a ⌘-click on a link is always the person's, and leaves focus where it is.
         if case .none = outcome, metalView.viewport.engagedLink?.pressed == true { return }
-        if metalView.inputAvailability == .displaced { displacedClick = event.timestamp }
         window?.makeFirstResponder(self)
         if case .select = outcome {
             readingCaret = nil
@@ -692,14 +692,11 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
         case .open(let number, let link):
             activate((number, link), at: point)
             updatePointer(at: uncovered(event.locationInWindow), flags: event.modifierFlags)
-        case .click:
-            // A second click selects a word and cancels this single click.
-            if let pressed = displacedClick, event.timestamp - pressed <= NSEvent.doubleClickInterval,
-               bounds.contains(point) {
-                singleClick = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
-                    self?.metalView.reclaim()
-                }
+        case .click where metalView.inputAvailability == .displaced:
+            // A double click's second press cancels this one, and selects a word instead.
+            displacedClick = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
+                self?.metalView.reclaim()
             }
         case .select:
             // A click on a command's bar selected its output.
@@ -708,17 +705,10 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
         default:
             break
         }
-        displacedClick = nil
-    }
-
-    private func cancelDisplacedClick() {
-        displacedClick = nil
-        singleClick?.cancel()
-        singleClick = nil
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        cancelDisplacedClick()
+        displacedClick?.cancel()
         guard case .report = press(.right, event) else { return super.rightMouseDown(with: event) }
     }
     override func rightMouseDragged(with event: NSEvent) { drag(.right, event) }
@@ -756,15 +746,6 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     override func mouseExited(with event: NSEvent) {
         watchModifiers(false)
         updatePointer(at: nil, flags: event.modifierFlags)
-    }
-
-    /// The terminal left its window, or the window closed, so no event ends what the pointer or a scroll started.
-    func leaveWindow() {
-        watchModifiers(false)
-        updatePointer(at: nil, flags: [])
-        heldBegan = nil
-        gesturePassed = false
-        stopResting()
     }
 
     /// A resize can clamp the clip view, and one that returns before the next layout leaves the viewport as it was,
@@ -973,7 +954,7 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     /// position. The program gets the travel as rows.
     override func scrollWheel(with event: NSEvent) {
         if event.phase.contains(.mayBegin) { metalView.wakeCompositor() }
-        cancelDisplacedClick()
+        displacedClick?.cancel()
         let scale = metalView.metrics?.scale ?? 1
         let unit = event.hasPreciseScrollingDeltas ? scale : CGFloat(metalView.viewport.rowHeight)
         let distance = Int((-event.scrollingDeltaY * unit).rounded())
@@ -1012,17 +993,16 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
         metalView.updateViewport { $0.endScroll() }
     }
 
+    /// The terminal hides, so it may never hear a trackpad gesture end.
+    func forgetGesture() { (heldBegan, gesturePassed) = (nil, false) }
+
     @objc private func scrollToLatest() {
         window?.makeFirstResponder(self)
         rest(at: metalView.updateViewport { $0.head(for: $0.latest) })
     }
 
-    /// The scroll view can post after the terminal leaves its window or the window closes, when a glide's timer ends
-    /// it. By then the terminal may be gone, so its own window comes first.
-    private var isInOpenWindow: Bool { window != nil && metalView.isInOpenWindow }
-
     @objc private func liveScrollBegan() {
-        guard isInOpenWindow else { return }
+        guard isShown else { return }
         stopResting()
         metalView.updateViewport { $0.beginScroll() }
     }
@@ -1030,7 +1010,7 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     /// A live scroll that ends within half a row of the latest carries on there, then ends at the latest as Latest
     /// does, so output during the glide is in view.
     @objc private func liveScrollEnded() {
-        guard isInOpenWindow else { return }
+        guard isShown else { return }
         rest(at: metalView.updateViewport { $0.head(for: $0.position) })
     }
 
@@ -1055,7 +1035,7 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
         // bounds in a window that isn't on screen.
         let timer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isInOpenWindow, self.metalView.viewport.isScrolling else { return }
+                guard let self, self.isShown, self.metalView.viewport.isScrolling else { return }
                 self.restingTimer = nil
                 history.contentView.setBoundsOrigin(origin)
                 history.reflectScrolledClipView(history.contentView)
@@ -1191,7 +1171,7 @@ final class MacTerminalInput: NSView, @MainActor NSTextInputClient, NSMenuItemVa
     }
 
     @objc private func historyDidScroll() {
-        guard !syncingHistory, isInOpenWindow, let history else { return }
+        guard !syncingHistory, isShown, let history else { return }
         let y = Int((history.contentView.bounds.minY * (metalView.metrics?.scale ?? 1)).rounded())
         if metalView.viewport.isScrolling {
             metalView.updateViewport { $0.scroll(to: y) }

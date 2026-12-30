@@ -307,8 +307,6 @@ export class TerminalView {
     /** Whether another client took the shell, which a click takes back once no second click follows. */
     #displaced = false;
     #reclaiming: ReturnType<typeof setTimeout> | undefined;
-    /** When the last press began. */
-    #pressed = 0;
     /**
      * The touch in progress: where it began, whether it goes to the program once its first move across rows picks,
      * and the times and page offsets its first finger moved through.
@@ -427,7 +425,7 @@ export class TerminalView {
             const outcome = this.#pointer(2, event, event.button) & 7;
             this.#pressing = event.buttons !== 0;
             // A double click selects a word instead, as a press while it waits says.
-            if (this.#displaced && outcome === PointerOutcome.click && event.timeStamp - this.#pressed < 500) {
+            if (this.#displaced && outcome === PointerOutcome.click) {
                 this.#reclaiming = setTimeout(() => this.#driver.reclaim(), 500);
             }
             // No mouse rests over the link a finger taps, so the tap opens it through the anchor itself.
@@ -1220,7 +1218,6 @@ export class TerminalView {
         if (event.target === this.#scroller || event.button > 2) return;
         event.preventDefault();
         this.#pressing = true;
-        this.#pressed = event.timeStamp;
         this.#controlClick = apple && event.button === 0 && event.ctrlKey;
         const result = this.#pointer(this.#mouse ? 0 : 5, event, event.button);
         this.#reported = (result & 7) === PointerOutcome.report;

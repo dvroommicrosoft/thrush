@@ -1,6 +1,7 @@
 import QuartzCore
 import SwiftUI
 import ThrushCore
+import ThrushProtocol
 
 /// A view that shows a terminal client. It keeps the client attached and its terminal current while hidden, and
 /// draws nothing until it shows. Keep the client in a model that outlives the view's SwiftUI updates.
@@ -176,13 +177,6 @@ import ThrushCore
     }
 
     @MainActor fileprivate final class Coordinator: ObservableObject {
-        /// The client's states as a person sees them. Every way the client waits for a shell is connecting.
-        private enum Phase {
-            case idle, connecting, connected, displaced
-            /// The shell ended, and its last frame is on its way to the screen.
-            case closing
-            case closed
-        }
         private weak var canvas: CanvasView?
         private var metalView: TerminalMetalView? { canvas?.metalView }
         #if os(iOS)
@@ -199,35 +193,30 @@ import ThrushCore
         private var output: OutputMailbox?
         /// How many of the program's writes the view has heard of through its mailbox.
         private var writes: UInt64 = 0
-        /// The shell whose screen the view last showed, as the terminal counts them.
+        /// The shell whose screen the view last showed, as the terminal counts them, or nil before the first.
         private var shell: UInt64?
         /// Whether a person sees the view. A hidden view takes no input and reports no focus.
         private var shown = false
-        private var reportedFocus = false
         private var appeared = false
         /// Whether the view draws. A window that's covered still shows its view, but nobody sees it draw.
         private var visible = false
         private var actions: Task<Void, Never>?
         private var spinnerDelay: Task<Void, Never>?
         private var announcedReconnect = false
-        private var phase = Phase.idle {
+        /// Where the client is, as the view last heard.
+        private var status = ClientState.Status.idle {
             didSet {
-                guard phase != oldValue else { return }
-                if phase != .connecting { announcedReconnect = false }
                 updateInput()
                 updateSpinner()
             }
-        }
-        /// Whether the view was handed a screen. While connecting, it says "Reconnecting".
-        private var hasScreen = false {
-            didSet { if hasScreen != oldValue, phase == .connecting { updateSpinner() } }
         }
         private var size: Terminal.Size?
 
         fileprivate func bind(_ canvas: CanvasView) {
             self.canvas = canvas
-            // The view draws once it shows.
+            // The view draws once it shows, and focused once it has the keyboard.
             canvas.metalView.setVisible(false)
+            canvas.metalView.drawsFocused = false
             canvas.onVisibility = { [weak self] in self?.updateActivity() }
             #if os(iOS)
             canvas.onBarSchemeChange = { [weak self] in
@@ -263,8 +252,7 @@ import ThrushCore
             self.probe = probe
             if clientChanged {
                 stop()
-                phase = .idle
-                hasScreen = false
+                status = .idle
                 shell = nil
                 metalView?.reset()
                 if let prepare = probe.prepare { enqueue { await prepare(next.client) } }
@@ -305,7 +293,7 @@ import ThrushCore
             if self.visible != visible { setVisible(visible) }
             if shown != wasShown {
                 if !shown {
-                    metalView?.cancelPendingInput()
+                    metalView?.endInteraction()
                     metalView?.releaseSurfaces()
                 }
                 updateInput()
@@ -317,10 +305,7 @@ import ThrushCore
             // A window shows a few frames before AppKit reports it uncovered, and the view draws as it shows rather
             // than leave the window blank until then. That frame shows the newest screen, with any output the view held
             // while its window was ordered out, and it draws nothing more until AppKit reports it.
-            if shown, !visible, probe.isVisible == nil, canvas.isInUnreportedKeyWindow {
-                presentOutput()
-                metalView?.drawFirstFrame()
-            }
+            if shown, !visible, probe.isVisible == nil, canvas.isInUnreportedKeyWindow { metalView?.drawFirstFrame() }
             #endif
         }
 
@@ -333,11 +318,11 @@ import ThrushCore
             writes = 0
             // A view that takes a client another view let go of, as a tab moved to another window does, draws that
             // view's newest screen as it shows, rather than nothing until the client answers.
-            if !hasScreen, let terminal = earlier?.newest?.terminal, terminal.replays > 0 { display(terminal) }
+            if shell == nil, let terminal = earlier?.newest?.terminal, terminal.replays > 0 { display(terminal) }
             // A view that attaches again holds keys until its client answers, as it does while it reconnects, so keys
             // typed as the app returns arrive. A key in a displaced view takes the shell back, and a closed shell
             // takes no keys.
-            if hasScreen, phase == .idle || phase == .connected { phase = .connecting }
+            if shell != nil, status == .idle || status == .connected { status = .connecting }
         }
 
         private func setVisible(_ visible: Bool) {
@@ -354,9 +339,8 @@ import ThrushCore
         /// Programs that set mode 1004 hear whether keystrokes reach this view, and its cursor shows it.
         private func updateFocus() {
             let focused = shown && canvas?.hasKeyboardFocus == true
-            metalView?.drawsFocused = focused
-            guard focused != reportedFocus, let client = view?.client else { return }
-            reportedFocus = focused
+            guard let metalView, metalView.drawsFocused != focused, let client = view?.client else { return }
+            metalView.drawsFocused = focused
             // A detached or reconnecting shell hears the current focus from its replay instead.
             enqueue { await client.actor.setFocused(focused) }
         }
@@ -378,12 +362,9 @@ import ThrushCore
             size = nil
             shown = false
             updateFocus()
-            visible = false
-            updateSpinner()
             updateInput()
-            metalView?.cancelPendingInput()
-            metalView?.finishFinalFrame()
-            metalView?.setVisible(false)
+            metalView?.endInteraction()
+            setVisible(false)
             // The detach follows any attach still on its way, even after SwiftUI removes the view.
             enqueue {
                 await client.actor.detach(mailbox)
@@ -429,25 +410,24 @@ import ThrushCore
         }
 
         private func input(_ input: Terminal.Input) {
-            guard case .paste(let text) = input, let confirmPaste = view?.confirmPaste,
-                  view?.client.pastePressesReturn(text) == true else { return send(input) }
+            // Input belongs to the shell that was on screen when it was typed or pasted.
             let mailbox = output, shell = shell
+            guard case .paste(let text) = input, let confirmPaste = view?.confirmPaste,
+                  view?.client.pastePressesReturn(text) == true else { return send(input, to: shell) }
             Task { [weak self] in
-                guard await confirmPaste(text), let self, output === mailbox, self.shell == shell else { return }
-                send(input)
+                guard await confirmPaste(text), let self, output === mailbox else { return }
+                send(input, to: shell)
             }
         }
 
-        private func send(_ input: Terminal.Input) {
+        private func send(_ input: Terminal.Input, to shell: UInt64?) {
             guard metalView?.acceptsTerminalInput == true else { return }
-            if phase == .displaced { reclaim() }
-            // A queued keystroke belongs to the shell that was on screen when it was typed.
-            let shell = shell
+            if status == .displaced { reclaim() }
             perform { client in try await client.actor.send(input, forShell: shell) }
         }
 
         private func reclaim() {
-            phase = .connecting
+            status = .connecting
             perform { client in await client.actor.attach(reclaim: true) }
         }
 
@@ -464,28 +444,27 @@ import ThrushCore
         private func presentOutput(notification: Bool = false) {
             guard let update = output?.take(notification: notification) else { return }
             noteWrites(update)
-            let isNewShell = shell != nil && shell != update.terminal.newShells
-            shell = update.terminal.newShells
-            if isNewShell {
+            if shell != nil, shell != update.terminal.newShells {
                 metalView?.cancelPendingInput()
                 if shown { metalView?.announce("New shell") }
             }
-            if update.status == .closed { return finishClose(update.terminal) }
             // The client's terminal is blank until a shell has drawn in it.
             if update.terminal.replays > 0 { display(update.terminal) }
-            let isReady = phase != .connected && update.status == .connected
-            phase = switch update.status {
-            case .idle: .idle
-            case .connected: .connected
-            case .displaced: .displaced
-            case .connecting, .resuming, .waiting, .closing, .closed: .connecting
+            let before = status
+            status = update.status
+            switch status {
+            case .connected where before != .connected: probe.observe?(.ready)
+            case .closed where before != .closed:
+                metalView?.dismissKeyboard()
+                // A client that closed before the view came has nothing new to say.
+                if before != .idle, shown { metalView?.announce("Shell closed") }
+            default: break
             }
-            if isReady { probe.observe?(.ready) }
         }
 
         private func display(_ terminal: Terminal) {
             metalView?.display(terminal)
-            hasScreen = true
+            shell = terminal.newShells
         }
 
         /// Whether the program wrote since the view last heard, which a hidden view marks unseen.
@@ -497,48 +476,37 @@ import ThrushCore
             return true
         }
 
-        private func finishClose(_ final: Terminal) {
-            guard phase != .closed else { return }
-            let announces = phase != .idle && phase != .closing, mailbox = output
-            phase = .closing
-            Task {
-                // Present the final bytes, including synchronized output, before the keyboard goes down.
-                await metalView?.presentFinal(final)
-                guard output === mailbox else { return }
-                phase = .closed
-                hasScreen = true
-                metalView?.dismissKeyboard()
-                if announces, shown { metalView?.announce("Shell closed") }
-            }
-        }
-
         /// A shown view takes keys while its shell is live. Until its client answers and while it waits for a shell,
         /// a new one included, it holds them, so keys typed into a new terminal reach its shell. A key in a displaced
         /// view takes the shell back.
         private func updateInput() {
-            let availability: TerminalMetalView.InputAvailability = switch phase {
+            let availability: TerminalMetalView.InputAvailability = switch status {
             case .connected: .live
-            case .idle, .connecting: .holdingKeys
+            case .idle, .connecting, .resuming, .waiting: .holdingKeys
             case .displaced: .displaced
             case .closing, .closed: .blocked
             }
             metalView?.inputAvailability = shown ? availability : .blocked
         }
 
+        /// The spinner shows while the client is on its way to its shell.
         private func updateSpinner() {
-            spinnerDelay?.cancel()
-            spinnerDelay = nil
-            guard visible, phase == .connecting else {
+            let waits = [.connecting, .resuming, .waiting].contains(status)
+            if !waits { announcedReconnect = false }
+            guard visible, waits else {
+                spinnerDelay?.cancel()
+                spinnerDelay = nil
                 metalView?.setWaiting(nil)
                 return
             }
+            guard spinnerDelay == nil else { return }
             // Most attachments finish before an indicator or announcement would be useful.
             spinnerDelay = Task { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
                 // A transition can cancel the wait after the sleep ends but before this resumes.
                 guard !Task.isCancelled, let self else { return }
-                metalView?.setWaiting(hasScreen ? "Reconnecting" : "Connecting")
-                if hasScreen, !announcedReconnect {
+                metalView?.setWaiting(shell == nil ? "Connecting" : "Reconnecting")
+                if shell != nil, !announcedReconnect {
                     announcedReconnect = true
                     metalView?.announce("Reconnecting")
                 }

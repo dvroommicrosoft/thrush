@@ -81,7 +81,7 @@ extension Viewport {
     /// as fish does, which moves its cursor there itself: a left press, on the prompt's rows or below. It's nil
     /// elsewhere, while the program tracks the pointer or doesn't hear input, and for a shell that didn't ask, whose
     /// cursor ``arrows(to:)`` walks instead.
-    package func clickReport(at point: (x: Double, y: Double)) -> Terminal.Input.Pointer? {
+    func clickReport(at point: (x: Double, y: Double)) -> Terminal.Input.Pointer? {
         guard programListens, let box, box.terminal.modes.mouseTracking == .off, let cell = cell(at: point) else {
             return nil
         }

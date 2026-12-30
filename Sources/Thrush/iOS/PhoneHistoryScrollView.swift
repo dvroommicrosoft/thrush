@@ -103,8 +103,6 @@ final class PhoneHistoryScrollView: UIView, UIScrollViewDelegate, UIGestureRecog
         isAccessibilityElement = false
         NotificationCenter.default.addObserver(self, selector: #selector(accessibilitySettingsChanged),
                                                name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground),
-                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -125,13 +123,6 @@ final class PhoneHistoryScrollView: UIView, UIScrollViewDelegate, UIGestureRecog
         super.safeAreaInsetsDidChange()
         synchronize()
     }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        if window == nil { endScroll() }
-    }
-
-    @objc private func enteredBackground() { endScroll() }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard let native = super.hitTest(point, with: event) else { return nil }
@@ -258,8 +249,7 @@ final class PhoneHistoryScrollView: UIView, UIScrollViewDelegate, UIGestureRecog
         scroll.setContentOffset(CGPoint(x: 0, y: y), animated: false)
     }
 
-    /// Ends the scroll in progress, as when the view leaves its window, the app goes to the background or a
-    /// turn begins, and stops the native motion with it.
+    /// Ends the scroll in progress, as when the view hides or a turn begins, and stops the native motion with it.
     func endScroll() {
         if scroll.isTracking {
             scroll.panGestureRecognizer.isEnabled = false
@@ -414,17 +404,14 @@ final class PhoneHistoryScrollView: UIView, UIScrollViewDelegate, UIGestureRecog
         guard metalView.cell(at: point) != nil else { return }
         selectionControls.dismissMenu()
         metalView.selection = nil
-        // A tap on the command line moves the shell's cursor there, with the press a shell that asked for clicks hears
-        // or else the arrows that walk it. The keyboard it raises moves the rows, so either is found under the finger
-        // first.
-        let report = plain ? metalView.viewport.clickReport(at: pixel) : nil
-        let arrows = plain && report == nil ? metalView.viewport.arrows(to: pixel) : nil
+        // The keyboard a tap raises moves the rows, so the viewport says what the tap does under the finger first.
+        let modifiers = gesture.modifierFlags.terminalModifiers
+        let outcomes = metalView.updateViewport {
+            [$0.press(.left, clicks: 1, modifiers: modifiers, linkModifier: false, at: pixel),
+             $0.release(.left, modifiers: modifiers, linkModifier: false, at: pixel, finger: true)]
+        }
         _ = metalView.focusInput()
-        if let report { metalView.sendInput(.pointer(report)) }
-        if let arrows { metalView.press(arrows.key, arrows.count) }
-        guard metalView.viewport.reportsPointer else { return }
-        metalView.pointer { $0.press(.left, clicks: 1, modifiers: [], linkModifier: false, at: pixel) }
-        metalView.pointer { $0.release(.left, modifiers: [], linkModifier: false, at: pixel) }
+        outcomes.forEach(metalView.send)
     }
 
     /// A long press selects the word under the finger, and a drag extends it by cell either side of the word.

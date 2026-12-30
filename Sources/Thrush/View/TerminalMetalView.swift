@@ -57,7 +57,7 @@ package final class TerminalMetalView: PlatformView {
         didSet {
             guard oldValue != reducesMotion else { return }
             updateCursorSpinner()
-            if showsBlinkingText { invalidateFrame() }
+            invalidateFrame()
         }
     }
     /// Whether the background draws opaque whatever the theme's opacity, as it does under Reduce Transparency or
@@ -213,12 +213,6 @@ package final class TerminalMetalView: PlatformView {
     package private(set) var clearColor = MTLClearColor()
     #if os(iOS)
     private var canvasLayout: (height: CGFloat, inset: CGFloat)?
-    #else
-    /// The view's window once it closes, until it shows again.
-    private weak var closedWindow: NSWindow?
-    private var windowVisibility: NSKeyValueObservation?
-    /// Called when the view's window closes, or shows or hides while open.
-    var onWindowOpenChange: (() -> Void)?
     #endif
 
     #if os(macOS)
@@ -230,16 +224,8 @@ package final class TerminalMetalView: PlatformView {
     }
     /// Recalculates cell geometry when the window's backing scale changes.
     package override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); updateGeometry() }
-    package override func viewWillMove(toWindow newWindow: NSWindow?) {
-        super.viewWillMove(toWindow: newWindow)
-        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: window)
-    }
     /// Updates rendering and grid geometry when the view moves into or out of a window.
-    package override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        observeWindow()
-        updateAttachment()
-    }
+    package override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); updateAttachment() }
     /// Resolves the terminal theme when AppKit changes the effective appearance.
     package override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); resolveTheme() }
     /// The drawable takes the frame's size again once the window's live resize ends.
@@ -491,22 +477,21 @@ package final class TerminalMetalView: PlatformView {
         return result
     }
 
-    /// Hands a pointer event to the viewport, and its report, or the arrows that walk the shell's cursor to a click, to
-    /// the program.
+    /// Hands a pointer event to the viewport, and what comes of it to the program.
     @discardableResult
     func pointer(_ event: (inout Viewport) -> Viewport.PointerOutcome) -> Viewport.PointerOutcome {
         let outcome = updateViewport(event)
-        switch outcome {
-        case .report(let pointer): onInput?(.pointer(pointer))
-        case .arrows(let key, let count): press(key, count)
-        default: break
-        }
+        send(outcome)
         return outcome
     }
 
-    /// Presses an arrow `count` times, which walks the shell's cursor along its command line as typed arrows do.
-    func press(_ key: Terminal.Input.Key, _ count: Int) {
-        for _ in 0..<count { sendInput(.key(key)) }
+    /// Sends the program a pointer's report, or the arrows that walk the shell's cursor to a click as typed ones do.
+    func send(_ outcome: Viewport.PointerOutcome) {
+        switch outcome {
+        case .report(let pointer): onInput?(.pointer(pointer))
+        case .arrows(let key, let count): for _ in 0..<count { sendInput(.key(key)) }
+        default: break
+        }
     }
 
     #if os(iOS)
@@ -517,7 +502,7 @@ package final class TerminalMetalView: PlatformView {
     /// the rows on screen at once and the waiting move by as much.
     private func showLift(withRows rowsChanged: Bool) {
         let y = -CGFloat(viewport.lift) / (metrics?.scale ?? 1)
-        guard window != nil, active else {
+        guard active else {
             pendingLift = nil
             if transform.ty != y { transform = CGAffineTransform(translationX: 0, y: y) }
             return
@@ -562,8 +547,6 @@ package final class TerminalMetalView: PlatformView {
         if (color(.background), backgroundOpacity) != background { backgroundChanged() }
     }
     private var synchronizedOutput = SynchronizedOutputGate()
-    private var finalFrameRevision: UInt64 = 0
-    private var finalFrameWaiter: CheckedContinuation<Void, Never>?
 
     /// Displays the latest state of the terminal, whether that's the program's next output, a replay or a new shell's
     /// screen, preserving the viewport's selection and scroll position when possible. A client hands it the copy
@@ -582,7 +565,7 @@ package final class TerminalMetalView: PlatformView {
 
     /// Tells the pacer when the view next changes, unless a frame that's already due will.
     private func scheduleNextFrame() {
-        guard active, isInOpenWindow, !framePacer.changing else { return }
+        guard active, !framePacer.changing else { return }
         framePacer.nextFrame = nextFrame(after: framePacer.frameTime)
     }
 
@@ -652,33 +635,10 @@ package final class TerminalMetalView: PlatformView {
     }
     #endif
 
-    /// Flush synchronized output and publish the final drawable before dismissing input. A view that draws nothing
-    /// shows the final screen when it draws again.
-    /// Simulator provides the GPU completion callback in place of a drawable presentation handler.
-    func presentFinal(_ next: Terminal) async {
-        synchronizedOutput = .init()
-        take(next, holdsForLift: false)
-        guard active, isInOpenWindow, MetalContext.device != nil else { return }
-        finishFinalFrame()
-        await withCheckedContinuation { continuation in
-            finalFrameWaiter = continuation
-            invalidateFrame()
-        }
-    }
-
-    func finishFinalFrame() {
-        finalFrameRevision &+= 1
-        finalFrameWaiter?.resume()
-        finalFrameWaiter = nil
-    }
-
     /// Clears the displayed screen, selection, scroll position and pending input before displaying a different terminal.
     func reset() {
-        finishFinalFrame()
         synchronizedOutput = .init()
-        #if os(macOS)
-        macInput.invalidateAccessibleText()
-        #else
+        #if os(iOS)
         clearLiftHold()
         heldGrid = nil
         #endif
@@ -744,7 +704,7 @@ package final class TerminalMetalView: PlatformView {
     /// lowers the lift (such as a full-screen program's shorter page) would leave the additive curve pulling the
     /// shorter page down from the clip's top.
     private var isLiftAnimating: Bool {
-        guard window != nil, active else { return false }
+        guard active else { return false }
         return layer.animationKeys()?.contains(where: { $0.hasPrefix("transform") }) == true
     }
 
@@ -800,7 +760,7 @@ package final class TerminalMetalView: PlatformView {
         case released
     }
     private var drawing = Drawing.everyFrame
-    var active: Bool { drawing == .everyFrame }
+    var active: Bool { drawing == .everyFrame && window != nil }
     private var dirty = true
     /// Whether the layer shows one of the view's frames, rather than nothing before the first or the clear pixel that
     /// took the place of the last.
@@ -815,7 +775,6 @@ package final class TerminalMetalView: PlatformView {
     }
     private var prepareTask: Task<Void, Never>?
     private lazy var framePacer = FramePacer(view: self)
-    private var showsBlinkingText = false
     var beforeOutputDraw: (() -> Void)?
     private var takingOutput = false
     package var onFrame: ((FrameMeasurement) -> Void)?
@@ -825,68 +784,9 @@ package final class TerminalMetalView: PlatformView {
     package var onFrameCompleted: (@MainActor (FrameMeasurement) -> Void)?
     private(set) var submissionCount = 0
 
-    /// Whether the view is in a window that's open. On the Mac a window that closes counts as no window, even when the
-    /// app keeps it to show again as a SwiftUI `Window` scene does, and showing it again counts as moving into a new
-    /// one. Minimizing or hiding a window keeps it open.
-    var isInOpenWindow: Bool {
-        #if os(macOS)
-        window != nil && window !== closedWindow
-        #else
-        window != nil
-        #endif
-    }
-
-    #if os(macOS)
-    private func observeWindow() {
-        windowVisibility = nil
-        guard let window else { return }
-        if window.isVisible { closedWindow = nil }
-        NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose),
-                                               name: NSWindow.willCloseNotification, object: window)
-        windowVisibility = window.observe(\.isVisible) { [weak self] window, _ in
-            MainActor.assumeIsolated { self?.windowVisibilityChanged(window) }
-        }
-    }
-
-    private func windowVisibilityChanged(_ window: NSWindow) {
-        if window.isVisible, closedWindow != nil {
-            windowOpenChanged(closed: nil)
-        } else if isInOpenWindow {
-            // An open window that hides and shows again, as SwiftUI's does while it reopens one, may report no
-            // change of occlusion, so whether the view shows and draws is checked again here.
-            onWindowOpenChange?()
-        }
-    }
-
-    @objc private func windowWillClose() { windowOpenChanged(closed: window) }
-
-    private func windowOpenChanged(closed: NSWindow?) {
-        guard closedWindow !== closed else { return }
-        closedWindow = closed
-        updateAttachment()
-        onWindowOpenChange?()
-    }
-    #endif
-
+    /// The view joined a window, perhaps on another display, or left one.
     private func updateAttachment() {
-        if !isInOpenWindow {
-            finishFinalFrame()
-            #if os(iOS)
-            releaseLiftHold(force: true)
-            #else
-            macInput.leaveWindow()
-            #endif
-            viewport.stopAnimating()
-            framePacer.stop()
-            // No end event reaches a view outside a window.
-            if viewport.isScrolling { updateViewport { $0.endScroll() } }
-        } else {
-            framePacer.reattach()
-            #if os(macOS)
-            // AppKit can move the clip view while the window is closed, so it goes back to where the terminal is.
-            macInput.refresh()
-            #endif
-        }
+        if window != nil { framePacer.reattach() }
         updateGeometry()
         updateCursorSpinner()
         invalidateFrame()
@@ -895,7 +795,7 @@ package final class TerminalMetalView: PlatformView {
     /// A covered Mac window keeps its shell and composition. Only the latest generation
     /// reaches Metal when the surface becomes visible again.
     func setVisible(_ visible: Bool) {
-        guard active != visible else { return }
+        guard (drawing == .everyFrame) != visible else { return }
         drawing = visible ? .everyFrame : .nothing
         updateCursorSpinner()
         if visible {
@@ -1043,7 +943,7 @@ package final class TerminalMetalView: PlatformView {
     /// Output taken by the frame being drawn needs no other.
     private func invalidateOutput() {
         dirty = true
-        guard active, isInOpenWindow, !takingOutput else { return }
+        guard active, !takingOutput else { return }
         framePacer.outputChanged()
     }
 
@@ -1051,7 +951,7 @@ package final class TerminalMetalView: PlatformView {
     /// which can present it in the transaction that moved the view.
     func invalidateFrame() {
         dirty = true
-        guard active, inFlight < 3, isInOpenWindow else { return }
+        guard active, inFlight < 3 else { return }
         #if os(macOS)
         framePacer.frameChanged()
         #else
@@ -1066,7 +966,7 @@ package final class TerminalMetalView: PlatformView {
     /// replaces it before it shows. A scroll's first motion would then show a refresh late. This frame takes that
     /// late pickup instead, so the motion that follows shows on time.
     func wakeCompositor() {
-        guard active, inFlight < 3, isInOpenWindow else { return }
+        guard active, inFlight < 3 else { return }
         framePacer.wakeCompositor()
     }
     #endif
@@ -1085,7 +985,7 @@ package final class TerminalMetalView: PlatformView {
 
     /// Shows a blinking cursor and starts its blink again, as a keystroke does.
     func restartCursorBlink() {
-        guard active, isInOpenWindow else { return }
+        guard active else { return }
         if viewport.rows.restartCursorBlink(at: framePacer.frameTime) {
             invalidateFrame()
         } else {
@@ -1110,7 +1010,7 @@ package final class TerminalMetalView: PlatformView {
     /// Submits the pending terminal frame when the pacer, or the display pass on iPhone, asks the view to draw.
     /// The frame's cost runs from when it was `due` until its GPU work ends.
     package func draw(due: Double = CACurrentMediaTime()) {
-        guard active || drawing == .firstFrame, dirty, inFlight < 3, isInOpenWindow else { return }
+        guard active || drawing == .firstFrame, dirty, inFlight < 3 else { return }
         if let clearPixel {
             // The pixel presents as its commands complete, and the frame must replace it rather than come before it.
             clearPixel.waitUntilCompleted()
@@ -1143,8 +1043,8 @@ package final class TerminalMetalView: PlatformView {
         #endif
         prepareRenderer()
         guard let renderer, let metrics, metalLayer.drawableSize != .zero else { return }
-        guard viewport.terminal != nil || submissionCount > 0 else {
-            // A view that has no screen yet and has drawn nothing leaves its layer empty, and the layer's background,
+        guard viewport.terminal != nil || showsFrame else {
+            // A view that has no screen yet and shows no frame leaves its layer empty, and the layer's background,
             // or the canvas's while it's translucent, shows what the cleared frame would. Its first frame comes with
             // the first screen its client hands it, so a new tab spends nothing on a drawable before then.
             dirty = false
@@ -1175,16 +1075,9 @@ package final class TerminalMetalView: PlatformView {
         do {
             let buffer = try encode()
             let submitted = CACurrentMediaTime()
-            let finalRevision = finalFrameWaiter == nil ? nil : finalFrameRevision
-            let report = onFrame
-            let presented: ((FrameMeasurement) -> Void)? = report == nil && finalRevision == nil ? nil : { [weak self] frame in
-                report?(frame)
-                guard let self, let finalRevision, finalFrameRevision == finalRevision else { return }
-                if frame.gpuCompleted { finishFinalFrame() } else { invalidateFrame() }
-            }
-            let timing = presented == nil && onFrameCompleted == nil ? nil : FrameTiming(
+            let timing = onFrame == nil && onFrameCompleted == nil ? nil : FrameTiming(
                 .init(generation: viewport.terminal?.generation ?? 0, submittedAt: submitted),
-                drawable: drawable, completed: onFrameCompleted, presented: presented)
+                drawable: drawable, completed: onFrameCompleted, presented: onFrame)
             buffer.addCompletedHandler { [weak self] command in
                 let completed = command.status == .completed
                 let ready = command.gpuEndTime > 0 ? command.gpuEndTime : CACurrentMediaTime()
@@ -1238,7 +1131,6 @@ package final class TerminalMetalView: PlatformView {
                 buffer.present(drawable)
                 buffer.commit()
             }
-            showsBlinkingText = viewportFrame?.blinks ?? false
         } catch {
             renderer.discardResources()
             NSLog("Thrush Metal frame failed: %@", String(describing: error))

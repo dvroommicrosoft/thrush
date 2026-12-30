@@ -6,8 +6,8 @@ extension TerminalMetalView {
     /// ``Viewport/find(_:matchCase:next:barHeight:)`` does, and tells VoiceOver. With `next` nil it returns false and
     /// does nothing for a query it already found.
     func find(_ query: String, matchCase: Bool, next: Bool?, barHeight: CGFloat = 0) -> Bool {
-        let pixels = Int((barHeight * (metrics?.scale ?? 1)).rounded(.up))
-        let isNew = updateViewport { $0.find(query, matchCase: matchCase, next: next, barHeight: pixels) }
+        let barHeight = pixels(barHeight)
+        let isNew = updateViewport { $0.find(query, matchCase: matchCase, next: next, barHeight: barHeight) }
         guard isNew || next != nil else { return false }
         invalidateFrame()
         announceMatches(stepped: next != nil)

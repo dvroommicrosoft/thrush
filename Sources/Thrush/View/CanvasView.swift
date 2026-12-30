@@ -92,6 +92,7 @@ package typealias PlatformView = UIView
     /// observer would hear every view that holds the canvas move in each frame of a window's resize. Only a canvas
     /// whose terminal takes the safe area hears it, and a canvas checks it once as its hold ends.
     private var safeArea: NSKeyValueObservation?
+    private var windowVisibility: NSKeyValueObservation?
     #endif
 
     init(metalView: TerminalMetalView) {
@@ -145,12 +146,6 @@ package typealias PlatformView = UIView
         ])
         #endif
         metalView.onBackgroundChange = { [weak self] in self?.updateBacking() }
-        #if os(macOS)
-        metalView.onWindowOpenChange = { [weak self] in
-            self?.onVisibility?()
-            self?.updateBar()
-        }
-        #endif
 
         let center = NotificationCenter.default
         #if os(macOS)
@@ -196,7 +191,7 @@ package typealias PlatformView = UIView
     /// a hidden tab is, while a minimized window, a hidden app's window and a covered one are only out of sight.
     var isShown: Bool {
         #if os(macOS)
-        guard metalView.isInOpenWindow, !isHiddenOrHasHiddenAncestor, let window else { return false }
+        guard let window, !isHiddenOrHasHiddenAncestor else { return false }
         // AppKit makes a window key as it orders it in and reports it ordered out for a moment in between, so the key
         // window counts as ordered in.
         return window.isVisible || window.isKeyWindow || window.isMiniaturized || NSApp.isHidden && window.canHide
@@ -246,11 +241,20 @@ package typealias PlatformView = UIView
     #if os(macOS)
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        // A window that hides and shows again at once, as SwiftUI's does while it reopens one, may report no change of
+        // occlusion.
+        windowVisibility = window?.observe(\.isVisible) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.visibilityChanged() }
+        }
+        visibilityChanged()
+    }
+    override func viewDidHide() { super.viewDidHide(); visibilityChanged() }
+    override func viewDidUnhide() { super.viewDidUnhide(); visibilityChanged() }
+
+    private func visibilityChanged() {
         onVisibility?()
         updateBar()
     }
-    override func viewDidHide() { super.viewDidHide(); onVisibility?(); updateBar() }
-    override func viewDidUnhide() { super.viewDidUnhide(); onVisibility?(); updateBar() }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateBar() }
 
     /// Places the backing over the whole canvas, the terminal in the safe area, and the toolbar cover above it.
@@ -433,8 +437,7 @@ package typealias PlatformView = UIView
     #if os(macOS)
     private func updateTitlebar(dark: Bool) {
         // A window ordered out keeps the title bar its canvas set, which orders in with it.
-        let claims = metalView.isInOpenWindow && !isHiddenOrHasHiddenAncestor && safeAreaInsets.top > 0
-        let window = claims ? self.window : nil
+        let window = !isHiddenOrHasHiddenAncestor && safeAreaInsets.top > 0 ? self.window : nil
         let next = window.flatMap(Self.titlebar(of:))
         if titlebar !== next {
             if let titlebar { release(titlebar) }

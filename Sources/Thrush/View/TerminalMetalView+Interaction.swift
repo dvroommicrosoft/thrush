@@ -27,11 +27,7 @@ extension TerminalMetalView {
     /// through history once the native scroll in progress stops.
     func sendInput(_ input: Terminal.Input) {
         if let pages = Viewport.pages(for: input) {
-            #if os(macOS)
-            macInput.endScroll()
-            #else
-            historyScrollView.endScroll()
-            #endif
+            endScroll()
             updateViewport { $0.scrollPage(by: pages) }
             return
         }
@@ -39,6 +35,25 @@ extension TerminalMetalView {
         updateViewport { $0.prepareForInput(input) }
         restartCursorBlink()
         onInput?(input)
+    }
+
+    /// Ends the scroll in progress and its native motion.
+    private func endScroll() {
+        #if os(macOS)
+        macInput.endScroll()
+        #else
+        historyScrollView.endScroll()
+        #endif
+    }
+
+    /// Ends what the person was doing as they stop seeing the view, since no event does: a scroll or its glide, a press,
+    /// a composition and an armed modifier.
+    func endInteraction() {
+        endScroll()
+        #if os(macOS)
+        macInput.forgetGesture()
+        #endif
+        cancelPendingInput()
     }
 
     func dismissKeyboard() {
@@ -114,7 +129,7 @@ extension TerminalMetalView {
 
     /// Queue speech without redirecting accessibility focus away from the viewport.
     func announce(_ text: String) {
-        guard isInOpenWindow else { return }
+        guard window != nil else { return }
         #if os(macOS)
         NSAccessibility.post(element: self, notification: .announcementRequested,
                              userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.low.rawValue])

@@ -79,7 +79,8 @@ import UIKit
     #expect(client.status != .closed && peer.opens == 2 && peer.closes == 1)
 }
 
-// With the keyboard down the terminal takes no typing, so its cursor draws hollow and holds steady.
+// With the keyboard down the terminal takes no typing, so its cursor draws hollow and holds steady. A client that closes
+// lowers it, and the terminal keeps a hardware keyboard's find keys.
 @Test func iPhoneCursorDrawsFocusedOnlyWhileTheTerminalTakesTyping() async throws {
     let client = TerminalClient(pty: { _ in ControlledPTY() })
     let metalView = TerminalMetalView(frame: CGRect(x: 0, y: 0, width: 402, height: 550))
@@ -99,6 +100,11 @@ import UIKit
     try await waitFor("the focused cursor") { metalView.drawsFocused }
     _ = metalView.phoneInput.resignFirstResponder()
     try await waitFor("the hollow cursor") { !metalView.drawsFocused }
+
+    try #require(metalView.focusInput())
     await client.close()
+    try await waitFor("the closed terminal's keyboard going down") {
+        !metalView.hasInputFocus && metalView.isFirstResponder && !metalView.drawsFocused
+    }
 }
 #endif
