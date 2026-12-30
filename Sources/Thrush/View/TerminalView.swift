@@ -125,7 +125,7 @@ import ThrushProtocol
         package enum Change {
             /// The client connected, and the view shows its shell.
             case ready
-            /// The program wrote.
+            /// The program wrote, and the view shows it unless it's hidden.
             case output
         }
 
@@ -437,19 +437,19 @@ import ThrushProtocol
         /// old rows alive.
         private func clientChanged() {
             guard let update = output?.newest else { return }
-            if noteWrites(update), !visible { metalView?.releaseTerminal() } else { presentOutput(notification: true) }
+            if !visible, noteWrites(update) { metalView?.releaseTerminal() } else { presentOutput(notification: true) }
         }
 
         /// Shows the client as it is now, unless the view does.
         private func presentOutput(notification: Bool = false) {
             guard let update = output?.take(notification: notification) else { return }
-            noteWrites(update)
             if shell != nil, shell != update.terminal.newShells {
                 metalView?.cancelPendingInput()
                 if shown { metalView?.announce("New shell") }
             }
             // The client's terminal is blank until a shell has drawn in it.
             if update.terminal.replays > 0 { display(update.terminal) }
+            noteWrites(update)
             let before = status
             status = update.status
             switch status {

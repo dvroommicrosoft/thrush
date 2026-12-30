@@ -9,10 +9,11 @@ import ThrushFixtures
 private struct ClientTestView: View {
     let client: TerminalClient
     let shown: Bool
+    var observe: ((TerminalView.Probe.Change) -> Void)?
 
     // Command-line windows may be occluded. SwiftUI still mounts and removes the actual view.
     private var terminalView: some View {
-        TerminalView(client).environment(\.terminalProbe, .init(isVisible: true))
+        TerminalView(client).environment(\.terminalProbe, .init(isVisible: true, observe: observe))
     }
 
     var body: some View {
@@ -72,6 +73,25 @@ private func mount<Root: View>(_ root: Root, uncovered: Bool = false) -> (NSHost
     #expect(client.status != .closed)
     await client.close()
     #expect(await pty.closes == 1)
+}
+
+// The Mac's echo check times each key's echo from when it hears of the output, by looking at what the view shows then.
+@Test func aProbeHearsOfOutputOnceTheViewShowsIt() async throws {
+    let pty = ControlledPTY()
+    let client = TerminalClient(pty: { _ in pty })
+    weak var view: TerminalMetalView?
+    var heard: String?
+    let (hostingView, window) = mount(ClientTestView(client: client, shown: true) { change in
+        if case .output = change { heard = view?.viewport.shown.first?.text }
+    })
+    defer { window.close() }
+    view = try await mounted(TerminalMetalView.self, in: hostingView)
+    for (output, row) in [("a", "a"), ("b", "ab"), ("c", "abc")] {
+        await pty.emit(output)
+        try await waitFor("the echo of \(output)") { view?.viewport.shown.first?.text == row }
+        #expect(heard == row)
+    }
+    await client.close()
 }
 
 // A window that isn't key takes no typing, so the program hears that it lost focus and the cursor shows it.
