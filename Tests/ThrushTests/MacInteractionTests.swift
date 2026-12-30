@@ -117,7 +117,7 @@ private struct FocusedTerminal: View {
 
     let moved = TerminalMetalView(frame: .zero)
     var firstFrameFocused: Bool?
-    moved.onFrameSubmitted = { _, _, _ in
+    moved.onFrameSubmitted = { _, _ in
         if firstFrameFocused == nil { firstFrameFocused = moved.drawsFocused }
     }
     var heard = false

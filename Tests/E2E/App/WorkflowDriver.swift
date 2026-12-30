@@ -45,7 +45,6 @@ final class WorkflowDriver {
     private let setActive: (Bool) -> Void
     private let http = URLSession(configuration: .ephemeral)
     private var lastFrame: SubmittedFrame?
-    private var inFlight: [Double: SubmittedFrame] = [:]
     private var submittedGeneration: UInt64?
     private var firstSubmission = -Double.infinity
     private var entries: [Entry] = []
@@ -104,20 +103,19 @@ final class WorkflowDriver {
         try Data().write(to: trace, options: .withoutOverwriting)
         let log = try FileHandle(forWritingTo: trace)
         defer { try? log.close() }
-        view.onFrameSubmitted = { [weak self] time, size, grid in
-            guard let self, size != nil, let shown = view.viewport.terminal,
-                  let layout = WorkflowCapture.Layout(view: view, drawableGrid: grid) else { return }
+        view.onFrameSubmitted = { [weak self] commands, _ in
+            guard let self, let shown = view.viewport.terminal, let layout = WorkflowCapture.Layout(view: view) else { return }
             submittedGeneration = shown.generation
-            inFlight[time] = SubmittedFrame(submittedAt: time, generation: shown.generation, layout: layout)
-        }
-        view.onFrameCompleted = { [weak self] measurement in
-            let time = measurement.submittedAt
-            guard let self, let frame = inFlight.removeValue(forKey: time), measurement.gpuCompleted,
-                  time >= firstSubmission, time >= (lastFrame?.submittedAt ?? -Double.infinity) else { return }
-            lastFrame = frame
+            let frame = SubmittedFrame(submittedAt: CACurrentMediaTime(), generation: shown.generation, layout: layout)
+            commands.addCompletedHandler { commands in
+                guard commands.status == .completed else { return }
+                Task { @MainActor in
+                    let last = max(self.firstSubmission, self.lastFrame?.submittedAt ?? -.infinity)
+                    if frame.submittedAt >= last { self.lastFrame = frame }
+                }
+            }
         }
         defer {
-            view.onFrameCompleted = nil
             view.onFrameSubmitted = nil
             http.invalidateAndCancel()
         }

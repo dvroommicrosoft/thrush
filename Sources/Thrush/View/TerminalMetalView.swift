@@ -303,11 +303,9 @@ package final class TerminalMetalView: PlatformView {
         #endif
         var needsGeometry = false
         if metrics?.scale != scale || metrics?.pointSize != nextSize || measuredFamily != fontFamily {
-            let measured = GlyphAtlas.metrics(scale: scale, fontFamily: fontFamily, pointSize: nextSize)
-                ?? GridMetrics(scale: scale, fontFamily: fontFamily, pointSize: nextSize)
+            let measured = GridMetrics(scale: scale, fontFamily: fontFamily, pointSize: nextSize)
             metrics = measured
             measuredFamily = fontFamily
-            renderer?.startOver()
             needsGeometry = true
             onMetricsChange?(measured)
         }
@@ -777,11 +775,8 @@ package final class TerminalMetalView: PlatformView {
     private lazy var framePacer = FramePacer(view: self)
     var beforeOutputDraw: (() -> Void)?
     private var takingOutput = false
-    package var onFrame: ((FrameMeasurement) -> Void)?
-    /// Capture the native layout at submission and match the GPU result using submittedAt.
-    package var onFrameSubmitted: ((Double, Terminal.Size?, CGRect) -> Void)?
-    /// Command-buffer completion can precede or outlive the drawable's presentation callback.
-    package var onFrameCompleted: (@MainActor (FrameMeasurement) -> Void)?
+    /// Hears each frame just before its commands commit, so a check can follow them and the drawable they present.
+    package var onFrameSubmitted: ((any MTLCommandBuffer, any CAMetalDrawable) -> Void)?
     private(set) var submissionCount = 0
 
     /// The view joined a window, perhaps on another display, or left one.
@@ -1004,9 +999,6 @@ package final class TerminalMetalView: PlatformView {
     package override func display(_ layer: CALayer) { draw() }
     #endif
 
-    /// The drawable the frame being drawn presents, while it draws.
-    package private(set) var currentDrawable: (any CAMetalDrawable)?
-
     /// Submits the pending terminal frame when the pacer, or the display pass on iPhone, asks the view to draw.
     /// The frame's cost runs from when it was `due` until its GPU work ends.
     package func draw(due: Double = CACurrentMediaTime()) {
@@ -1054,35 +1046,26 @@ package final class TerminalMetalView: PlatformView {
             // Core Animation had no drawable to give. Nothing else may follow, so the pacer tries again.
             return framePacer.retry()
         }
-        currentDrawable = drawable
-        defer { currentDrawable = nil }
         let size = frameSize, time = framePacer.frameTime
-        var viewportFrame: Viewport.Frame?
-        func encode() throws -> any MTLCommandBuffer {
-            // The viewport lists rows and glyphs by what the renderer kept, so it starts over when the renderer did.
-            if renderer.startedOver { viewport.rows.reset() }
-            viewportFrame = viewport.frame(width: Int(size.width), height: Int(size.height), theme: resolvedTheme,
+        var moves = false
+        do {
+            let (buffer, _) = try renderer.encode(metrics: metrics, fontFamily: measuredFamily,
+                                                  pass: pass(into: drawable)) { startsOver in
+                if startsOver { viewport.rows.reset() }
+                let frame = viewport.frame(width: Int(size.width), height: Int(size.height), theme: resolvedTheme,
                                            accent: viewport.landedCommand == nil ? nil : accent,
                                            marksLinks: Self.marksLinks,
                                            showsCursor: acceptsTerminalInput && cursorSpinner == nil,
                                            focused: drawsFocused, at: time,
                                            cursorBlinks: cursorBlinks && !prefersNonBlinkingCursor,
                                            cursorShape: cursorShape, reducesMotion: reducesMotion)
-            // A frame whose glyphs the atlas couldn't hold draws again on the page it started over.
-            return try renderer.encode(viewportFrame, keys: viewport.rows.key, metrics: metrics,
-                                       fontFamily: measuredFamily, pass: pass(into: drawable))?.buffer ?? encode()
-        }
-        do {
-            let buffer = try encode()
-            let submitted = CACurrentMediaTime()
-            let timing = onFrame == nil && onFrameCompleted == nil ? nil : FrameTiming(
-                .init(generation: viewport.terminal?.generation ?? 0, submittedAt: submitted),
-                drawable: drawable, completed: onFrameCompleted, presented: onFrame)
+                moves = frame?.moves == true
+                return (frame, viewport.rows.key)
+            }
             buffer.addCompletedHandler { [weak self] command in
                 let completed = command.status == .completed
                 let ready = command.gpuEndTime > 0 ? command.gpuEndTime : CACurrentMediaTime()
                 Task { @MainActor in
-                    timing?.complete(succeeded: completed)
                     guard let self else { return }
                     if completed { self.framePacer.record(cost: ready - due) }
                     self.inFlight -= 1
@@ -1094,7 +1077,7 @@ package final class TerminalMetalView: PlatformView {
             showsFrame = true
             if drawing == .firstFrame { drawing = .nothing }
             // An inactive view's frame wakes nothing after it, such as a blink.
-            framePacer.drew(next: active ? nextFrame(after: time) : nil, moves: active && viewportFrame?.moves == true)
+            framePacer.drew(next: active ? nextFrame(after: time) : nil, moves: active && moves)
             inFlight += 1
             submissionCount += 1
             #if os(iOS)
@@ -1107,14 +1090,7 @@ package final class TerminalMetalView: PlatformView {
                 historyScrollView.synchronize()
             }
             #endif
-            if let onFrameSubmitted {
-                // The screen's cells, below the rows the viewport shows above them.
-                let (size, top) = (viewport.terminal?.size, viewport.offset)
-                let grid = CGRect(x: CGFloat(metrics.x(0)), y: CGFloat(metrics.y(top) - Float(viewport.part)),
-                                  width: CGFloat(metrics.x(size?.columns ?? 0) - metrics.x(0)),
-                                  height: CGFloat(metrics.y(top + (size?.rows ?? 0)) - metrics.y(top)))
-                onFrameSubmitted(submitted, size, grid)
-            }
+            onFrameSubmitted?(buffer, drawable)
             #if os(iOS)
             lastFrameCommands = buffer
             #endif

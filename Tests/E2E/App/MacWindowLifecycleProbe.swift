@@ -27,7 +27,6 @@ final class MacWindowLifecycleProbe {
     private let folder: URL
     private var readyEvents = 0
     private var submitted = 0
-    private var inFlight: [Double: UInt64] = [:]
     private var lastCompleted: UInt64?
     private var drawn: Drawn?
 
@@ -40,15 +39,16 @@ final class MacWindowLifecycleProbe {
 
     private func observe() {
         host.onReady = { [weak self] in self?.readyEvents += 1 }
-        host.view.onFrameSubmitted = { [weak self] time, _, grid in
+        host.view.onFrameSubmitted = { [weak self] commands, _ in
             guard let self else { return }
             submitted += 1
-            drawn = Drawn(offset: host.view.viewport.offset, focused: host.view.drawsFocused, gridTop: grid.minY)
-            if let generation = host.view.viewport.terminal?.generation { inFlight[time] = generation }
-        }
-        host.view.onFrameCompleted = { [weak self] frame in
-            guard let self, let generation = inFlight.removeValue(forKey: frame.submittedAt), frame.gpuCompleted else { return }
-            lastCompleted = max(lastCompleted ?? 0, generation)
+            drawn = Drawn(offset: host.view.viewport.offset, focused: host.view.drawsFocused,
+                          gridTop: host.view.drawnScreen.minY)
+            guard let generation = host.view.viewport.terminal?.generation else { return }
+            commands.addCompletedHandler { commands in
+                guard commands.status == .completed else { return }
+                Task { @MainActor in self.lastCompleted = max(self.lastCompleted ?? 0, generation) }
+            }
         }
     }
 

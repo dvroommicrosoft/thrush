@@ -98,14 +98,6 @@ final class GlyphAtlas {
         return atlas
     }
 
-    /// The metrics an atlas in use measured for a font and scale, so a view that draws them needn't measure them
-    /// again. A family installed since draws in its own metrics once no atlas uses the face it replaced.
-    @MainActor static func metrics(scale: Double, fontFamily: String?, pointSize: Double) -> GridMetrics? {
-        inUse.lazy.compactMap { $0() }.first {
-            $0.metrics.scale == scale && $0.metrics.pointSize == pointSize && $0.fontFamily == fontFamily
-        }?.metrics
-    }
-
     /// Each atlas a renderer holds, held weakly, so the last renderer to let go of one frees it.
     @MainActor private static var inUse: [() -> GlyphAtlas?] = []
 
@@ -179,29 +171,23 @@ final class GlyphAtlas {
     /// uploads is on the page before another view's frame reads it.
     func encodeUploads(into commandBuffer: any MTLCommandBuffer) throws {
         guard !uploads.isEmpty else { return }
-        // A 256-byte pitch supports both discrete Mac GPUs and Apple GPUs.
-        let height = metrics.rowHeightPixels, lengths = uploads.map { (($0.width * 4 + 255) / 256 * 256) * height }
-        guard let staging = device.makeBuffer(length: lengths.reduce(0, +), options: .storageModeShared),
+        let height = metrics.rowHeightPixels
+        guard let staging = device.makeBuffer(length: uploads.reduce(0) { $0 + $1.pixels.count },
+                                              options: .storageModeShared),
               let blit = commandBuffer.makeBlitCommandEncoder() else { throw RendererFailure.allocation }
         staging.label = "Thrush glyph upload"
         blit.label = "Upload shaped glyphs"
         var offset = 0
-        for (upload, length) in zip(uploads, lengths) {
-            let pitch = length / height
-            upload.pixels.withUnsafeBytes { bytes in
-                for row in 0..<height {
-                    staging.contents().advanced(by: offset + row * pitch).copyMemory(
-                        from: bytes.baseAddress!.advanced(by: row * upload.width * 4),
-                        byteCount: upload.width * 4
-                    )
-                }
+        for upload in uploads {
+            upload.pixels.withUnsafeBytes {
+                staging.contents().advanced(by: offset).copyMemory(from: $0.baseAddress!, byteCount: $0.count)
             }
             blit.copy(from: staging, sourceOffset: offset,
-                      sourceBytesPerRow: pitch, sourceBytesPerImage: length,
+                      sourceBytesPerRow: upload.width * 4, sourceBytesPerImage: upload.pixels.count,
                       sourceSize: MTLSize(width: upload.width, height: height, depth: 1),
                       to: page, destinationSlice: 0, destinationLevel: 0,
                       destinationOrigin: upload.origin)
-            offset += length
+            offset += upload.pixels.count
         }
         blit.endEncoding()
         uploads.removeAll(keepingCapacity: true)

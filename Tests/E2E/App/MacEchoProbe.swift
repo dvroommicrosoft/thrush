@@ -59,16 +59,20 @@ final class MacEchoProbe {
             key.arrived = CACurrentMediaTime()
             pending = key
         }
-        host.view.onFrameSubmitted = { [weak self] time, _, _ in
+        host.view.onFrameSubmitted = { [weak self] _, drawable in
             guard let self, var key = pending, key.submitted == nil, shows(key.typed) else { return }
-            key.submitted = time
+            let submitted = CACurrentMediaTime()
+            key.submitted = submitted
             pending = key
-        }
-        host.view.onFrame = { [weak self] frame in
-            guard let self, var key = pending, !key.shown, frame.submittedAt == key.submitted else { return }
-            key.presented = frame.presentedTime
-            key.shown = true
-            pending = key
+            drawable.addPresentedHandler { drawable in
+                let time = drawable.presentedTime
+                Task { @MainActor in
+                    // The next key may be pending by the time this frame's presentation is heard.
+                    guard self.pending?.submitted == submitted else { return }
+                    self.pending?.presented = time > 0 ? time : nil
+                    self.pending?.shown = true
+                }
+            }
         }
     }
 

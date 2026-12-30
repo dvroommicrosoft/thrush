@@ -125,10 +125,7 @@ func aLiveResizeGrowsTheDrawableInStepsAndEndsAtTheViewsSize() async throws {
     func pixels(_ size: CGSize) -> CGSize { CGSize(width: size.width * scale, height: size.height * scale) }
     let start = pixels(view.bounds.size)
     var targets: [CGSize] = []
-    view.onFrameSubmitted = { [unowned view] _, _, _ in
-        let texture = view.currentDrawable?.texture
-        targets.append(CGSize(width: texture?.width ?? 0, height: texture?.height ?? 0))
-    }
+    view.onFrameSubmitted = { targets.append(CGSize(width: $1.texture.width, height: $1.texture.height)) }
 
     window.resizing = true
     for step in 1...12 {

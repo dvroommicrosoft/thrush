@@ -33,15 +33,13 @@ final class FramePacer {
     private var moves = false
     /// When a frame drawn now shows on the media clock: the refresh the link last ticked for, or now once that
     /// has passed.
-    var frameTime: Double { max(CACurrentMediaTime(), target) }
+    var frameTime: Double { max(CACurrentMediaTime(), schedule.refresh ?? 0) }
 
     private unowned let view: TerminalMetalView
     private(set) var link: CADisplayLink?
     private var timer: DispatchSourceTimer?
     /// Sleeps until the view next changes on its own.
     private var wake: DispatchSourceTimer?
-    /// The refresh the latest tick was for.
-    private var target = 0.0
     /// The refresh that the waiting change draws for.
     private var pending: Double?
     /// When the first change the waiting frame shows arrived.
@@ -193,7 +191,6 @@ final class FramePacer {
 
     func tick(_ link: CADisplayLink) {
         schedule.observe(target: link.targetTimestamp, duration: link.targetTimestamp - link.timestamp)
-        target = link.targetTimestamp
         awaitingTick = false
         let draws = tickDraws
         tickDraws = false
@@ -257,7 +254,7 @@ extension FramePacer {
         static let slack = 0.001
 
         /// The latest refresh the display link reported.
-        private var refresh: Double?
+        private(set) var refresh: Double?
         /// The measured time between refreshes. It averages over every refresh since `epoch`, so it
         /// still predicts refreshes on the display's own cadence while no link ticks.
         private(set) var interval = 1.0 / 60

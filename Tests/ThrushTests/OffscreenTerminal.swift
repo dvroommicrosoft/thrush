@@ -71,8 +71,6 @@ final class OffscreenTerminal {
     let view: TerminalMetalView
     /// What the view's viewport keeps for its renderer.
     var rows = RowBuilder()
-    /// The family the last frame drew in. Like the view, the host starts over when it changes.
-    var fontFamily: String?
 
     init() async throws {
         device = try #require(MTLCreateSystemDefaultDevice())
@@ -87,14 +85,10 @@ final class OffscreenTerminal {
               reducesMotion: Bool = false, background: Terminal.RGB? = nil, fontFamily: String? = nil,
               drawable: (width: Int, height: Int)? = nil) throws -> Pixels {
         view.theme = theme
-        if fontFamily != self.fontFamily {
-            self.fontFamily = fontFamily
-            renderer.discardResources()
-        }
         let target = drawable ?? (width, height)
-        // A frame whose glyphs the atlas couldn't hold draws again on the page it started over, as in the view.
-        while true {
-            if renderer.startedOver { rows.reset() }
+        return try encode(metrics: metrics, fontFamily: fontFamily, width: target.width, height: target.height,
+                          background: background) { startsOver in
+            if startsOver { rows.reset() }
             // Like the viewport, a frame with nothing to show stops the blinks.
             if terminal == nil { rows.stopBlinking() }
             let frame = terminal.map {
@@ -103,8 +97,7 @@ final class OffscreenTerminal {
                           showsCursor: showsCursor, focused: focused, at: time,
                           cursorBlinks: cursorBlinks, reducesMotion: reducesMotion)
             }
-            if let pixels = try encode(frame, keys: rows.key, metrics: metrics, width: target.width,
-                                       height: target.height, background: background) { return pixels }
+            return (frame, rows.key)
         }
     }
 
@@ -112,21 +105,24 @@ final class OffscreenTerminal {
     func draw(_ viewport: inout Viewport, theme: TerminalTheme, accent: Terminal.RGB? = nil,
               width: Int = Probe.canvasWidth, height: Int = Probe.canvasHeight, at time: Double = 0) throws -> Pixels {
         view.theme = theme
-        if renderer.startedOver { viewport.rows.reset() }
-        let frame = viewport.frame(width: width, height: height, theme: view.resolvedTheme, accent: accent, at: time)
-        return try #require(try encode(frame, keys: viewport.rows.key, metrics: viewport.metrics!, width: width, height: height))
+        return try encode(metrics: viewport.metrics!, width: width, height: height) { startsOver in
+            if startsOver { viewport.rows.reset() }
+            return (viewport.frame(width: width, height: height, theme: view.resolvedTheme, accent: accent, at: time),
+                    viewport.rows.key)
+        }
     }
 
     /// Draws `frame`, whose glyphs the atlas holds.
     func render(_ frame: Viewport.Frame?, background: Terminal.RGB? = nil) throws -> Pixels {
-        try #require(try encode(frame, keys: rows.key, metrics: .init(scale: 2), width: Probe.canvasWidth,
-                                height: Probe.canvasHeight, background: background))
+        try encode(metrics: .init(scale: 2), width: Probe.canvasWidth, height: Probe.canvasHeight,
+                   background: background) { _ in (frame, rows.key) }
     }
 
-    /// Draws `frame` on a drawable `width` × `height` pixels cleared to `background`, or to the view's own color. It
-    /// returns nil when the atlas started over instead.
-    private func encode(_ frame: Viewport.Frame?, keys: (UInt32) -> GlyphKey, metrics: GridMetrics, width: Int,
-                        height: Int, background: Terminal.RGB? = nil) throws -> Pixels? {
+    /// Draws the frame `next` makes on a drawable `width` × `height` pixels cleared to `background`, or to the view's own
+    /// color.
+    private func encode(metrics: GridMetrics, fontFamily: String? = nil, width: Int, height: Int,
+                        background: Terminal.RGB? = nil,
+                        _ next: (Bool) -> (frame: Viewport.Frame?, keys: (UInt32) -> GlyphKey)) throws -> Pixels {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width,
                                                                  height: height, mipmapped: false)
         descriptor.storageMode = .private
@@ -140,8 +136,12 @@ final class OffscreenTerminal {
         attachment.clearColor = background.map {
             MTLClearColor(red: Double($0.red) / 255, green: Double($0.green) / 255, blue: Double($0.blue) / 255, alpha: 1)
         } ?? view.clearColor
-        guard let (buffer, uploads) = try renderer.encode(frame, keys: keys, metrics: metrics,
-                                                          fontFamily: fontFamily, pass: pass) else { return nil }
+        var rowsBuilt = 0
+        let (buffer, uploads) = try renderer.encode(metrics: metrics, fontFamily: fontFamily, pass: pass) {
+            let made = next($0)
+            rowsBuilt = made.frame?.rowsBuilt ?? 0
+            return made
+        }
 
         let size = width * height * 4
         let memory = try #require(device.makeBuffer(length: size, options: .storageModeShared))
@@ -152,7 +152,7 @@ final class OffscreenTerminal {
                   destinationBytesPerImage: size)
         blit.endEncoding()
         buffer.commit()
-        return Pixels(width: width, rowsPrepared: frame?.rowsBuilt ?? 0, uploads: uploads, commands: buffer, memory: memory)
+        return Pixels(width: width, rowsPrepared: rowsBuilt, uploads: uploads, commands: buffer, memory: memory)
     }
 
     /// Waits until the texture of an image the renderer is decoding is ready.

@@ -38,11 +38,11 @@ private final class SubmittedFrame {
     let presentsWithTransaction: Bool
     let focused: Bool
 
-    init(_ view: TerminalMetalView, size: Terminal.Size?) {
-        texture = view.currentDrawable?.texture
-        width = texture?.width ?? 0
+    init(_ view: TerminalMetalView, _ drawable: any CAMetalDrawable) {
+        texture = drawable.texture
+        width = drawable.texture.width
         text = view.viewport.shown.map(\.text).joined(separator: "\n")
-        self.size = size
+        size = view.viewport.terminal?.size
         presentsWithTransaction = view.metalLayer.presentsWithTransaction
         focused = view.drawsFocused
     }
@@ -179,9 +179,7 @@ private final class SubmittedFrame {
         host.layoutSubtreeIfNeeded()
     }
     var widths: [Int] = []
-    metalView.onFrameSubmitted = { [unowned metalView] _, _, _ in
-        widths.append(metalView.currentDrawable?.texture.width ?? 0)
-    }
+    metalView.onFrameSubmitted = { widths.append($1.texture.width) }
     try await waitFor("the tab's first frame") { await client.actor.status == .connected && !widths.isEmpty }
     let grid = try #require(metalView.gridSize)
 
@@ -210,7 +208,7 @@ private final class SubmittedFrame {
     window.orderFront(nil)
     defer { window.close() }
     var frames: [SubmittedFrame] = []
-    view.onFrameSubmitted = { [unowned view] _, size, _ in frames.append(SubmittedFrame(view, size: size)) }
+    view.onFrameSubmitted = { [unowned view] in frames.append(SubmittedFrame(view, $1)) }
     var terminal = Terminal(columns: 40, rows: 10)
     for step in 1...3 {
         terminal.write("Step \(step)\r\n")
@@ -306,7 +304,7 @@ private final class Sheet: NSPanel {
     defer { sheet.close() }
     try #require(sheet.isKeyWindow)
     var frames: [SubmittedFrame] = []
-    view.onFrameSubmitted = { [unowned view] _, size, _ in frames.append(SubmittedFrame(view, size: size)) }
+    view.onFrameSubmitted = { [unowned view] in frames.append(SubmittedFrame(view, $1)) }
     // Three frames, so the layer has made each surface it keeps for drawing.
     for line in 1...3 {
         await pty.emit(line == 1 ? "line 1" : "\r\nline \(line)")
@@ -408,7 +406,7 @@ func aTabMovedToAnotherWindowDrawsAsItShows(_ move: WindowMove) async throws {
     try await waitFor("the prompt") { old.viewport.shown.first?.text.hasPrefix("prompt") == true }
 
     var frames: [SubmittedFrame] = []
-    new.onFrameSubmitted = { [unowned new] _, size, _ in frames.append(SubmittedFrame(new, size: size)) }
+    new.onFrameSubmitted = { [unowned new] in frames.append(SubmittedFrame(new, $1)) }
     func leave() {
         oldHost.rootView = VisibilityHost(client: client, metalView: old, shown: false, visible: nil)
         oldHost.layoutSubtreeIfNeeded()
@@ -456,7 +454,7 @@ func aTabMovedToAnotherWindowDrawsAsItShows(_ move: WindowMove) async throws {
     window.orderFront(nil)
     defer { window.close() }
     var widths: [Int] = []
-    view.onFrameSubmitted = { [unowned view] _, _, _ in widths.append(view.currentDrawable?.texture.width ?? 0) }
+    view.onFrameSubmitted = { widths.append($1.texture.width) }
     let terminal = Terminal(columns: 40, rows: 10, "Shown\r\n")
     view.display(terminal)
     try await waitFor("a frame") { !widths.isEmpty }

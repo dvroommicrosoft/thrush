@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 import Thrush
 #if os(iOS)
 import UIKit
@@ -58,20 +59,15 @@ enum PhoneCapture {
     }
 
     struct Submission {
-        let time: Double
+        let time = CACurrentMediaTime()
         let drawing: Drawing
         let cells: CGRect
-        var measurement: FrameMeasurement?
-
-        mutating func complete(_ frame: FrameMeasurement) {
-            guard frame.submittedAt == time, frame.gpuCompleted, frame.generation == drawing.generation else { return }
-            measurement = frame
-        }
+        var gpuCompleted = false
 
         func applying(to state: State, drawing current: Drawing?) -> State {
-            guard current == drawing, drawing.fits(state), let measurement else { return state }
+            guard current == drawing, drawing.fits(state), gpuCompleted else { return state }
             var state = state
-            state.generation = measurement.generation
+            state.generation = drawing.generation
             state.gpuCompleted = true
             state.cellGridPixels = cells
             return state
@@ -119,17 +115,20 @@ enum PhoneCapture {
             guard let current = layout() else { return }
             write(latest?.applying(to: current.state, drawing: current.drawing) ?? current.state)
         }
-        view.onFrameSubmitted = { time, size, cells in
+        let completed: @MainActor (Double?) -> Void = { time in
+            if latest?.time == time { latest?.gpuCompleted = true }
+            writeLatest()
+        }
+        view.onFrameSubmitted = { [unowned view] commands, _ in
             latest = nil
             guard let current = layout() else { return }
-            if let drawing = current.drawing, drawing.size == size {
-                latest = Submission(time: time, drawing: drawing, cells: cells)
-            }
+            latest = current.drawing.map { Submission(drawing: $0, cells: view.drawnScreen) }
             write(current.state)
-        }
-        view.onFrame = { frame in
-            latest?.complete(frame)
-            writeLatest()
+            let time = latest?.time
+            commands.addCompletedHandler { commands in
+                let drawn = commands.status == .completed ? time : nil
+                Task { await completed(drawn) }
+            }
         }
         return writeLatest
     }

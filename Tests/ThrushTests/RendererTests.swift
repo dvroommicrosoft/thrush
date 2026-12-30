@@ -892,7 +892,7 @@ private struct TranslucentTerminal: View {
     #expect(a.pipeline === b.pipeline && a.queue === b.queue && MetalContext.shared?.pipeline === a.pipeline)
 }
 
-@Test func viewsShareAnAtlasWithItsMetricsAndBuildTheirRowsAgainWhenAnotherStartsItOver() async throws {
+@Test func viewsShareAnAtlasAndBuildTheirRowsAgainWhenAnotherStartsItOver() async throws {
     // A size no other test draws at, so this test's views are the only ones on the atlas, and large enough that
     // two rows of letters fill its page.
     let metrics = GridMetrics(scale: 2, pointSize: 96)
@@ -908,11 +908,6 @@ private struct TranslucentTerminal: View {
         let shared = try other.draw(screen, theme: .dark, metrics: metrics, width: width, height: height)
         #expect(first.uploads == 3 && shared.uploads == 0)
         #expect(shared.bytes == first.bytes)
-        // A view that draws the same font and scale takes the atlas's metrics rather than measuring them.
-        #expect(GlyphAtlas.metrics(scale: 2, fontFamily: nil, pointSize: 96) == metrics)
-        #expect(GlyphAtlas.metrics(scale: 1, fontFamily: nil, pointSize: 96) == nil)
-        #expect(GlyphAtlas.metrics(scale: 2, fontFamily: "Menlo", pointSize: 96) == nil)
-
         atlas = try GlyphAtlas.shared(on: host.device, for: metrics)
         // Three of the first view's frames are still drawing as the second view's starts the atlas over.
         let inFlight = try (0..<3).map { _ in
@@ -929,7 +924,6 @@ private struct TranslucentTerminal: View {
         #expect(rebuilt.rowsPrepared == first.rowsPrepared && rebuilt.bytes == first.bytes)
     }
     #expect(atlas == nil)
-    #expect(GlyphAtlas.metrics(scale: 2, fontFamily: nil, pointSize: 96) == nil)
 }
 
 @Test func aSessionThatMarksItsCommandsDrawsAsOneThatDoesntUntilOneFailsWhichDrawsARedDot() async throws {
@@ -1073,8 +1067,7 @@ func anImageKeepsItsTextureThroughAStartOverAndItsBuffersNewPictureUntilItDecode
     let (x, y) = (Int(metrics.x(0)), Int(metrics.y(0)))
     _ = try host.render(imageFrame([image]), background: black)
     await host.imageReady()
-    // A resize starts the rows over, and the frame after it carries the PNG again, which draws at once.
-    host.renderer.startOver()
+    // The rows can start over, and the frame after carries the PNG again, which draws at once.
     #expect(try host.render(imageFrame([image]), background: black)[x, y] == pack(texel(0, 0)))
 
     // A new picture for the image draws the old one until it decodes. Its texture is half the size of its rectangle,

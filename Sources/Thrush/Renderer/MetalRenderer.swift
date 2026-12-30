@@ -4,7 +4,7 @@ import Metal
 import ThrushCore
 
 enum RendererFailure: Error {
-    case allocation, invalidDimensions, missingEncoder, missingRenderTarget
+    case allocation, invalidDimensions
 }
 
 /// Draws a terminal's view. The core lays out every row as quads, and this uploads them as they come, keeps a row's
@@ -27,7 +27,7 @@ final class MetalRenderer {
     let context: MetalContext
     private var colorTable: (any MTLBuffer)?
     private var atlas: GlyphAtlas?
-    /// The atlas's generation the tiles and rows belong to, or nil until the renderer keeps a whole frame.
+    /// The atlas's generation the tiles and rows belong to, or nil unless the renderer kept the last frame whole.
     private var generation: Int?
     /// The tile for each glyph number the core has given, and the buffer the shader finds them in.
     private var tiles: [GlyphTile] = []
@@ -42,66 +42,57 @@ final class MetalRenderer {
 
     init(_ context: MetalContext) { self.context = context }
 
-    /// Whether the renderer kept no whole frame, or another view has started the atlas they share over since. A frame
-    /// lists rows and glyphs by what the renderer kept, so the viewport's rows start over before the next one.
-    var startedOver: Bool { atlas == nil || generation != atlas?.generation }
-
-    /// Has the next frame build every row and number its glyphs from the start.
-    func startOver() { generation = nil }
-
     func discardResources() {
         atlas = nil
         rows.removeAll()
         images.removeAll()
     }
 
-    /// Encodes `frame`, made for `pass`'s target or its top-left corner since the renderer last started over, or a
-    /// blank frame, and returns its command buffer and how many glyphs it uploads. It returns nil when the atlas can't
-    /// hold the frame's new glyphs and starts over, and the renderer with it, so the view asks for the frame again.
-    /// `keys` names each glyph number the frame gives, and they draw in `fontFamily`, which `metrics` measured.
-    /// Blinking ink takes the frame's opacity and the cursor is an overlay, so neither blink builds a row again.
-    func encode(_ frame: Viewport.Frame?, keys: (UInt32) -> GlyphKey, metrics: GridMetrics, fontFamily: String?,
-                pass: MTLRenderPassDescriptor) throws -> (buffer: any MTLCommandBuffer, glyphUploads: Int)? {
-        guard let target = pass.colorAttachments[0].texture else { throw RendererFailure.missingRenderTarget }
-        generation = nil
+    /// Encodes the frame `next` makes for `pass`'s target or its top-left corner, drawn in `fontFamily`, which `metrics`
+    /// measured, and returns its command buffer and how many glyphs it uploads.
+    ///
+    /// A frame lists rows and glyph numbers by what the last one left with the renderer, so `next` hears whether to start
+    /// over instead, as in another font, after a failure or once any view starts the atlas over. It's asked again when
+    /// the atlas can't hold a frame's new glyphs and starts over itself. `keys` names each glyph number, and with no
+    /// frame the pass only clears. Blinking ink takes the frame's opacity and the cursor is an overlay, so neither blink
+    /// builds a row again.
+    func encode(metrics: GridMetrics, fontFamily: String?, pass: MTLRenderPassDescriptor,
+                _ next: (_ startsOver: Bool) -> (frame: Viewport.Frame?, keys: (UInt32) -> GlyphKey)) throws
+        -> (buffer: any MTLCommandBuffer, glyphUploads: Int) {
         if atlas?.metrics != metrics || atlas?.fontFamily != fontFamily {
             atlas = try GlyphAtlas.shared(on: context.device, for: metrics, fontFamily: fontFamily)
+            generation = nil
         }
-        guard let atlas else { throw RendererFailure.allocation }
-        let initialUploads = atlas.uploadCount
-        var visible: [(row: Row, top: Float)] = [], overlays: [(row: Row, overlay: Viewport.Frame.Overlay)] = []
-        if let frame {
-            if !frame.glyphs.isEmpty {
-                // The page grows only when an empty one can't hold a frame's glyphs.
-                let growing = atlas.isEmpty
-                guard let new = try atlas.tiles(for: frame.glyphs.map(keys)) else {
-                    try atlas.startOver(growing: growing)
-                    return nil
-                }
-                tiles.replaceSubrange(Int(frame.glyphs.lowerBound)..., with: new)
-                tileTable = try buffer(of: tiles)
-            }
-            if let colors = frame.colors { colorTable = try buffer(of: colors.map(\.vector)) }
-            var next: [UInt32: Row] = [:]
-            for row in frame.rows {
-                guard let kept = try row.quads.map { try upload($0) } ?? next[row.id] ?? rows[row.id] else { continue }
-                next[row.id] = kept
-                visible.append((kept, row.top))
-            }
-            rows = next
-            overlays = try (frame.overlays + [frame.cursor].compactMap(\.self))
-                .map { (try upload($0.quads, forOneFrame: true), $0) }
-        } else {
-            rows.removeAll()
-        }
-        showImages(frame?.images ?? [])
+        let atlas = atlas!, initialUploads = atlas.uploadCount
+        var (frame, keys) = next(generation != atlas.generation)
+        generation = nil
+        while try !place(frame?.glyphs ?? 0..<0, keys, on: atlas) { (frame, keys) = next(true) }
         guard let buffer = context.queue.makeCommandBuffer() else { throw RendererFailure.allocation }
         try atlas.encodeUploads(into: buffer)
         guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else {
             // Other views can draw the glyphs this buffer uploads, so it commits without the frame.
             buffer.commit()
-            throw RendererFailure.missingEncoder
+            throw RendererFailure.allocation
         }
+        defer { encoder.endEncoding() }
+        guard let frame else {
+            rows.removeAll()
+            images.removeAll()
+            return (buffer, 0)
+        }
+
+        if let colors = frame.colors { colorTable = try self.buffer(of: colors.map(\.vector)) }
+        var visible: [(row: Row, top: Float)] = [], listed: [UInt32: Row] = [:]
+        for row in frame.rows {
+            guard let kept = try row.quads.map({ try upload($0) }) ?? listed[row.id] ?? rows[row.id] else { continue }
+            listed[row.id] = kept
+            visible.append((kept, row.top))
+        }
+        rows = listed
+        let overlays = try (frame.overlays + [frame.cursor].compactMap(\.self))
+            .map { (row: try upload($0.quads, forOneFrame: true), overlay: $0) }
+        showImages(frame.images)
+        let target = pass.colorAttachments[0].texture!
         encoder.setRenderPipelineState(context.pipeline)
         func clip(to rows: Range<Int>) {
             guard !rows.isEmpty else { return }
@@ -127,7 +118,7 @@ final class MetalRenderer {
             case .bytes(let quads):
                 quads.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 0) }
             }
-            encoder.setVertexValue(SIMD4(Float(target.width), Float(target.height), top, frame?.blinkOpacity ?? 1), index: 1)
+            encoder.setVertexValue(SIMD4(Float(target.width), Float(target.height), top, frame.blinkOpacity), index: 1)
             draw(image: 0)
             // Then each image's quads draw with its texture, once it's ready.
             for id in row.images {
@@ -140,17 +131,30 @@ final class MetalRenderer {
         }
         // Rows draw as they are, and each overlay at its own scale and opacity.
         encoder.setVertexValue(SIMD4<Float>(1, 0, 0, 1), index: 4)
-        if let frame { clip(to: frame.clip) }
+        clip(to: frame.clip)
         for (row, top) in visible { draw(row, top: top) }
         for (row, overlay) in overlays {
             encoder.setVertexValue(SIMD4(overlay.scale, overlay.center.x, overlay.center.y, overlay.opacity), index: 4)
             clip(to: overlay.clip)
             draw(row, top: overlay.top)
         }
-        encoder.endEncoding()
         // The renderer keeps everything this frame listed, so the next one can list only what changes.
-        if frame != nil { generation = atlas.generation }
+        generation = atlas.generation
         return (buffer, atlas.uploadCount - initialUploads)
+    }
+
+    /// Finds the tiles for a frame's new glyph numbers. When the page can't hold them the atlas starts over, on a larger
+    /// one only if this one was empty, and it returns false.
+    private func place(_ glyphs: Range<UInt32>, _ keys: (UInt32) -> GlyphKey, on atlas: GlyphAtlas) throws -> Bool {
+        guard !glyphs.isEmpty else { return true }
+        let growing = atlas.isEmpty
+        guard let new = try atlas.tiles(for: glyphs.map(keys)) else {
+            try atlas.startOver(growing: growing)
+            return false
+        }
+        tiles.replaceSubrange(Int(glyphs.lowerBound)..., with: new)
+        tileTable = try buffer(of: tiles)
+        return true
     }
 
     /// Quads for one frame, as the cursor's and an animation's are, go with their draw call when they fit the 4 KB
