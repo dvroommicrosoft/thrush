@@ -244,6 +244,7 @@ final class PTY: @unchecked Sendable {
     /// crashed whenever a shell crashed.
     static func supervise(shell: String, name: String) -> Int32 {
         let leader = getpid()
+        let parent = getppid()
         var tty = stat(), child: pid_t = 0
         guard shell.hasPrefix("/"), getsid(0) == leader, isatty(0) == 1, fstat(0, &tty) == 0,
               tcgetsid(0) == leader || ioctl(0, TIOCSCTTY, 0) == 0 else { return 126 }
@@ -252,9 +253,44 @@ final class PTY: @unchecked Sendable {
         guard posix_spawn(&child, shell, nil, nil, arguments, environ) == 0 else { return 127 }
         // The child inherits normal dispositions. Only it should react to interactive signals.
         for interactive in [SIGINT, SIGQUIT, SIGTSTP, SIGHUP] { signal(interactive, SIG_IGN) }
+        defer { endJobs(on: tty.st_rdev, of: leader) }
+        if shellExited(child, parent: parent) { return 0 }
+
+        // A busy shell may never read EOF. Give its hangup handler a second before forcing it to exit.
+        kill(child, SIGHUP)
+        for _ in 0..<100 {
+            if waitpid(child, nil, WNOHANG) == child { return 0 }
+            usleep(10_000)
+        }
+        kill(child, SIGKILL)
         while waitpid(child, nil, 0) == -1 && errno == EINTR {}
-        endJobs(on: tty.st_rdev, of: leader)
         return 0
+    }
+
+    // A planned handoff keeps the server PID and PTY master. Only an exit or hangup ends the session.
+    private static func shellExited(_ child: pid_t, parent: pid_t) -> Bool {
+        let queue = kqueue()
+        guard queue >= 0 else { return false }
+        defer { close(queue) }
+        let flags = UInt16(EV_ADD | EV_CLEAR)
+        var changes = [child, parent].map {
+            kevent(ident: UInt($0), filter: Int16(EVFILT_PROC), flags: flags, fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
+        }
+        changes.append(kevent(ident: 0, filter: Int16(EVFILT_READ), flags: flags, fflags: 0, data: 0, udata: nil))
+        guard kevent(queue, &changes, Int32(changes.count), nil, 0, nil) == 0, getppid() == parent else { return false }
+        while true {
+            var event = kevent()
+            if kevent(queue, nil, 0, &event, 1, nil) == -1 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if event.filter == Int16(EVFILT_PROC) {
+                guard event.ident == UInt(child) else { return false }
+                while waitpid(child, nil, 0) == -1 && errno == EINTR {}
+                return true
+            }
+            if event.flags & UInt16(EV_EOF | EV_ERROR) != 0 { return false }
+        }
     }
 
     // Darwin clears a shell's controlling tty when its session leader exits. The supervisor

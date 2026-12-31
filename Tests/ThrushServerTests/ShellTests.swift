@@ -252,4 +252,53 @@ func aShellClosesItsClientHoweverItEnds(command: String) async throws {
     try await waitFor("The supervisor must end with its shell.") { !process.isRunning }
     #expect(process.terminationStatus == 0)
 }
+
+/// A server that crashes cleans up idle, busy and SIGHUP-ignoring shells without touching another process.
+@Test(arguments: ["idle", "busy", "ignoring"])
+func aCrashedServerCleansUpOnlyItsShells(scenario: String) async throws {
+    try await ServerProcess.run { server in
+        let client = await server.client()
+        try await client.actor.open()
+        try await client.actor.type("echo $$ $PPID > thrush-pids\r")
+        var fields: [pid_t] = []
+        try await waitFor("The shell must report its supervisor.") {
+            if let text = try? String(contentsOf: server.work.appending(path: "thrush-pids"), encoding: .utf8) {
+                fields = text.split { $0.isWhitespace }.compactMap { pid_t($0) }
+            }
+            return fields.count == 2
+        }
+        let shell = fields[0], supervisor = fields[1]
+        try #require(supervisor > 1 && shell > 1 && getsid(shell) == supervisor)
+        var jobs = [shell, supervisor]
+        defer {
+            for pid in jobs.reversed() where getsid(pid) == supervisor { kill(pid, SIGKILL) }
+        }
+
+        if scenario != "idle" {
+            let trap = scenario == "ignoring" ? "trap '' HUP; " : ""
+            try await client.actor.type(trap + "/bin/sh -c 'echo $$ > foreground; exec sleep 300'\r")
+            try await waitFor("The foreground command must start.") {
+                guard let text = try? String(contentsOf: server.work.appending(path: "foreground"), encoding: .utf8),
+                      let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      pid > 1, getsid(pid) == supervisor else { return false }
+                jobs.append(pid)
+                return true
+            }
+        }
+
+        let collateral = Process()
+        collateral.executableURL = URL(filePath: "/bin/sleep")
+        collateral.arguments = ["300"]
+        try collateral.run()
+        defer {
+            if collateral.isRunning { collateral.terminate() }
+        }
+
+        try #require(kill(server.process.processIdentifier, SIGKILL) == 0)
+        try await waitFor("The supervisor, shell and foreground job must end after the server crashes.") {
+            jobs.allSatisfy { kill($0, 0) == -1 && errno == ESRCH }
+        }
+        #expect(kill(collateral.processIdentifier, 0) == 0)
+    }
+}
 #endif
